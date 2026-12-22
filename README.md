@@ -74,8 +74,6 @@ apps, with recordings and Windows support, use tui-test itself.
 - `replay` repeats real input. Do not use it when the steps have lasting effects,
   such as deleting files.
 - Border checks understand line-drawing characters, not `+--+` boxes.
-- Mouse input always uses the modern (SGR, mode 1006) encoding, even if the app
-  forgot to ask for it. A real terminal would then send something else.
 - An app that copies with an empty clipboard name (`ESC ]52;;`, as tmux does)
   makes the terminal library give up. tuipeek reports it; `replay` recovers.
 - Arabic and Indic scripts are not joined up in images, and Chinese, Japanese

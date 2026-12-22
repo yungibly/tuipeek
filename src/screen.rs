@@ -309,7 +309,11 @@ impl Screen {
                 }
                 let (left, right) = self.widen(r, start, end);
                 c = c.max(right + 1);
-                out.push(Region { top: r, bottom: r, left, right });
+                // A name and its size in a table are one row, not two news.
+                match out.last_mut().filter(|x| x.top == r && x.right < left) {
+                    Some(x) if (x.right + 1..left).all(|c| self.glyph(r, c) == ' ') => x.right = right,
+                    _ => out.push(Region { top: r, bottom: r, left, right }),
+                }
             }
         }
         // Join pieces that touch until nothing more joins.
@@ -1116,6 +1120,14 @@ mod tests {
         assert_eq!((moved[1].what.as_str(), moved[1].to.as_str()), ("\"Configure\"", "reverse"));
         assert!(after.changed_regions(&before).is_empty());
         assert_eq!(after.highlights()[0].text, "Configure");
+    }
+
+    #[test]
+    fn cells_of_one_table_row_stay_together_but_panes_do_not_mix() {
+        let before = screen(&["│ a.txt    1 KB │ one        │", "│ b.txt    2 KB │ same       │"]);
+        let after = screen(&["│ c.csv    7 MB │ two        │", "│ d.csv    8 MB │ same       │"]);
+        let found: Vec<_> = after.changed_regions(&before).iter().map(|x| (x.top, x.bottom, x.left, x.right)).collect();
+        assert_eq!(found, [(0, 1, 1, 15), (0, 0, 17, 20)]);
     }
 
     fn problems(lines: &[&str]) -> Vec<String> {

@@ -12,8 +12,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tui_test::input::mouse;
-use tui_test::{KeyAction, MouseButton, MouseOptions, Operation, OperationResult, Session};
+use tui_test::logger::Logger;
+use tui_test::{Engine, KeyAction, Operation, OperationResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
@@ -126,6 +126,14 @@ impl Response {
     }
 }
 
+// Mouse codes, as terminals send them.
+const LEFT: u8 = 0;
+const RIGHT: u8 = 2;
+const NO_BUTTON: u8 = 3;
+const MOVING: u8 = 32;
+const WHEEL_UP: u8 = 64;
+const WHEEL_DOWN: u8 = 65;
+
 const DRAG_STEPS: i32 = 8;
 const POLL: Duration = Duration::from_millis(10);
 /// A press and its release arrive apart, as from a hand; some apps need that.
@@ -150,7 +158,7 @@ struct Settled {
 
 struct Server {
     name: String,
-    session: Session,
+    engine: Arc<Engine>,
     /// Who is waiting for the current answer.
     client: Option<UnixStream>,
     /// Why there is no app at all: the last attempt to start it failed.
@@ -197,7 +205,7 @@ struct Shared {
     /// Held by whichever request is being carried out; the others queue.
     server: Mutex<Option<Server>>,
     /// Outside the lock, so that `stop` can interrupt a request in progress.
-    session: Session,
+    engine: Arc<Engine>,
     last_used: Mutex<Instant>,
 }
 
@@ -211,7 +219,7 @@ pub fn serve(name: &str, socket: &Path) -> std::io::Result<()> {
         name: name.into(),
         socket: socket.into(),
         server: Mutex::new(None),
-        session: Session::new(name),
+        engine: Arc::new(Engine::new(name.into(), Arc::new(Logger::disabled()), socket.with_extension("cast"))),
         last_used: Mutex::new(Instant::now()),
     });
     loop {
@@ -288,7 +296,7 @@ impl Shared {
         }
         let response = match (request, slot.as_mut()) {
             (Request::Start(_), Some(_)) => Response::fail("an app is already running here\n".into()),
-            (Request::Start(launch), None) => match Server::start(&self.name, self.session.clone(), launch) {
+            (Request::Start(launch), None) => match Server::start(&self.name, self.engine.clone(), launch) {
                 Ok((server, response)) => {
                     *slot = Some(server);
                     response
@@ -316,11 +324,11 @@ impl Shared {
     fn stop(&self) {
         // First, so that a new session of this name can never lose its socket.
         let _ = std::fs::remove_file(&self.socket);
-        self.session.interrupt();
-        let session = self.session.clone();
+        self.engine.interrupt();
+        let engine = self.engine.clone();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = session.close();
+            let _ = engine.execute(Operation::Close);
             let _ = done.send(());
         });
         let _ = finished.recv_timeout(Duration::from_secs(3));
@@ -339,10 +347,10 @@ fn reply(mut stream: &UnixStream, response: &Response) -> std::io::Result<()> {
 }
 
 impl Server {
-    fn start(name: &str, session: Session, launch: Launch) -> Result<(Server, Response), String> {
+    fn start(name: &str, engine: Arc<Engine>, launch: Launch) -> Result<(Server, Response), String> {
         let mut server = Server {
             name: name.into(),
-            session,
+            engine,
             client: None,
             down: None,
             size: (launch.cols, launch.rows),
@@ -387,8 +395,8 @@ impl Server {
             env.push(("COLORFGBG".to_string(), "0;15".to_string()));
         }
         env.extend(self.launch.env.clone());
-        self.session
-            .run(tui_test::RunOptions {
+        self.engine
+            .execute(Operation::Run(tui_test::RunOptions {
                 backend: tui_test::Backend::Alacritty,
                 program,
                 args: self.launch.argv[1..].to_vec(),
@@ -402,7 +410,7 @@ impl Server {
                 timeouts: Default::default(),
                 recording: Default::default(),
                 style: Default::default(),
-            })
+            }))
             .map(|_| ())
             .map_err(|e| {
                 let why = e.to_string();
@@ -421,13 +429,13 @@ impl Server {
         let broken = |e: String| {
             format!("lost sight of the app, the terminal emulator stopped: {e}\n`tuipeek replay` starts it again.")
         };
-        let state = match self.session.execute(Operation::State) {
+        let state = match self.engine.execute(Operation::State) {
             Ok(OperationResult::State(state)) => state,
             Ok(_) => return Err(broken("unexpected answer".into())),
             Err(e) => return Err(broken(e.to_string())),
         };
         let (cols, rows) = (state.cols, state.rows);
-        let cells = match self.session.execute(Operation::Cells { x: 0, y: 0, w: cols, h: rows }) {
+        let cells = match self.engine.execute(Operation::Cells { x: 0, y: 0, w: cols, h: rows }) {
             Ok(OperationResult::Cells(cells)) => cells,
             Ok(_) => return Err(broken("unexpected answer".into())),
             Err(e) => return Err(broken(e.to_string())),
@@ -469,6 +477,9 @@ impl Server {
         }
         if mode("focus_events") {
             left_on.push("focus reporting still on".into());
+        }
+        if state.exited.is_some() && self.engine.frame().is_some_and(|f| !f.keyboard_mode.is_empty()) {
+            left_on.push("kitty keyboard mode still on".into());
         }
         if state.exited.is_some() && tty_is_raw() {
             left_on.push("still in raw mode (typing would not show)".into());
@@ -606,10 +617,11 @@ impl Server {
         for (i, step) in steps.into_iter().enumerate() {
             let before = self.capture()?;
             if let Some(code) = before.exited {
+                let seen = self.seen.exited.is_some();
                 let out = format!(
                     "cannot {}: the app has exited (code {code}). Start it again with `tuipeek replay` or `tuipeek run`.\n{}",
                     step.describe(),
-                    self.exit_text(&before)
+                    if seen { String::new() } else { self.exit_text(&before) }
                 );
                 self.seen = before;
                 return Ok(Response::fail(out));
@@ -676,9 +688,26 @@ impl Server {
         })
     }
 
+    /// Report one mouse event in the format the app asked for. Old curses
+    /// versions, such as the one macOS comes with, know only the first.
+    fn mouse(&self, code: u8, release: bool, row: u16, col: u16) -> Result<(), String> {
+        let modern = self.engine.monitor_mouse_size().is_some();
+        let bytes = if modern {
+            format!("\x1b[<{code};{};{}{}", col + 1, row + 1, if release { 'm' } else { 'M' }).into_bytes()
+        } else {
+            // One byte each, which is why this format ends at column 222.
+            let place = |n: u16| u8::try_from(n + 33).map_err(|_| {
+                "the app asked for the old mouse format, which cannot say anything beyond row or column 222; \
+                 it should also turn on mode 1006".to_string()
+            });
+            vec![0x1b, b'[', b'M', 32 + if release { NO_BUTTON } else { code }, place(col)?, place(row)?]
+        };
+        self.engine.write_monitor_input_raw(&bytes).map_err(|e| e.to_string())
+    }
+
     /// Carry out one step. Waiting steps return the screen they ended on.
     fn perform(&mut self, step: &Step, now: &Screen, pace: Pace) -> Result<Option<Settled>, String> {
-        let run = |op: Operation| self.session.execute(op).map(|_| ()).map_err(|e| e.to_string());
+        let run = |op: Operation| self.engine.execute(op).map(|_| ()).map_err(|e| e.to_string());
         let write = |data: String| run(Operation::Write { data });
         let quiet = Duration::from_millis(pace.quiet_ms);
         match step {
@@ -725,54 +754,54 @@ impl Server {
             }
             Step::Click { target, right, double } => {
                 let (row, col) = self.point(target, now)?;
-                let button = if *right { MouseButton::Right } else { MouseButton::Left };
-                let button = MouseOptions::new(button);
+                let button = if *right { RIGHT } else { LEFT };
                 for i in 0..if *double { 4 } else { 2 } {
                     if i > 0 {
                         std::thread::sleep(CLICK);
                     }
-                    write(if i % 2 == 0 { mouse::down(col, row, button) } else { mouse::up(col, row, button) })?;
+                    self.mouse(button, i % 2 == 1, row, col)?;
                 }
             }
             Step::Drag { from, to, hold } => {
                 let (r1, c1) = self.point(from, now)?;
                 let (r2, c2) = self.point(to, now)?;
-                let left = MouseOptions::default();
-                write(mouse::down(c1, r1, left))?;
+                self.mouse(LEFT, false, r1, c1)?;
                 // Apps act on the pointer travelling, not on it jumping.
                 let along = |a: u16, b: u16, i: i32| (a as i32 + (b as i32 - a as i32) * i / DRAG_STEPS) as u16;
                 // To an app that asked for clicks only, a terminal reports none of it.
                 for i in 1..=if now.mouse >= Mouse::Drags { DRAG_STEPS } else { 0 } {
                     std::thread::sleep(Duration::from_millis(12));
-                    write(mouse::drag_motion(along(c1, c2, i), along(r1, r2, i), left))?;
+                    self.mouse(LEFT + MOVING, false, along(r1, r2, i), along(c1, c2, i))?;
                 }
                 if !hold {
                     std::thread::sleep(Duration::from_millis(12));
-                    write(mouse::up(c2, r2, left))?;
+                    self.mouse(LEFT, true, r2, c2)?;
                 }
                 self.held = hold.then_some((r2, c2));
             }
             Step::Release => {
                 let (row, col) = self.held.take().ok_or("the button is not held; use `drag --hold` first")?;
-                write(mouse::up(col, row, MouseOptions::default()))?;
+                self.mouse(LEFT, true, row, col)?;
             }
             Step::Hover(target) => {
                 let (row, col) = self.point(target, now)?;
-                match &mut self.held {
-                    Some(at) => {
-                        *at = (row, col);
-                        write(mouse::drag_motion(col, row, MouseOptions::default()))?;
+                match self.held {
+                    Some(_) => {
+                        self.held = Some((row, col));
+                        self.mouse(LEFT + MOVING, false, row, col)?;
                     }
                     None if now.mouse < Mouse::Motion => {
                         return Err("the app has not asked for pointer movement (mode 1003), so it would never see this".into());
                     }
-                    None => write(mouse::motion(col, row))?,
+                    None => self.mouse(NO_BUTTON + MOVING, false, row, col)?,
                 }
             }
             Step::Scroll { up, amount, target } => {
                 let centre = Target::At { row: now.rows / 2, col: now.cols / 2 };
                 let (row, col) = self.point(target.as_ref().unwrap_or(&centre), now)?;
-                write(mouse::scroll(col, row, *up).repeat((*amount).max(1) as usize))?;
+                for _ in 0..(*amount).max(1) {
+                    self.mouse(if *up { WHEEL_UP } else { WHEEL_DOWN }, false, row, col)?;
+                }
             }
             Step::Sleep(ms) => {
                 std::thread::sleep(Duration::from_millis(*ms));
@@ -882,7 +911,7 @@ impl Server {
             return Ok(Response::ok(out));
         }
         if scrollback {
-            return match self.session.execute(Operation::Text { full: true }) {
+            return match self.engine.execute(Operation::Text { full: true }) {
                 Ok(OperationResult::Text(text)) => Ok(Response::ok(format!("{}\n", text.trim_end()))),
                 Ok(_) => Err("no text".into()),
                 Err(e) => Err(e.to_string()),
@@ -1014,7 +1043,7 @@ impl Server {
 
     fn resize_to(&mut self, cols: u16, rows: u16, quiet: Duration) -> Result<Settled, String> {
         let before = self.capture()?;
-        self.session.execute(Operation::Resize { cols, rows }).map_err(|e| e.to_string())?;
+        self.engine.execute(Operation::Resize { cols, rows }).map_err(|e| e.to_string())?;
         self.size = (cols, rows);
         // The grid changes size at once; the app redraws a moment later.
         let resized = self.capture()?;
@@ -1125,7 +1154,7 @@ impl Server {
     }
 
     fn exit_text(&self, screen: &Screen) -> String {
-        let text = match self.session.execute(Operation::Text { full: true }) {
+        let text = match self.engine.execute(Operation::Text { full: true }) {
             Ok(OperationResult::Text(text)) => text,
             _ => String::new(),
         };
@@ -1156,6 +1185,7 @@ impl Server {
         let cursor_moved = now.cursor != before.cursor;
         self.quiet = !cursor_moved && changed.as_ref().is_some_and(|rows| rows.is_empty());
         let rows = changed.clone().unwrap_or_default();
+        let asked = full;
         let regions = now.changed_regions(&before);
         let (w, h) = now.extent();
         let touched: usize = regions.iter().map(Region::area).sum();
@@ -1251,7 +1281,7 @@ impl Server {
             out.push_str(&format!("cursor at {row},{col}\n"));
         }
         // Repeating a known problem after every key would only be noise.
-        let known = if full { Vec::new() } else { before.problems() };
+        let known = if asked { Vec::new() } else { before.problems() };
         let problems: Vec<_> = now.problems().into_iter().filter(|p| !known.contains(p)).collect();
         if !problems.is_empty() {
             out.push_str("problems:\n");

@@ -40,7 +40,9 @@ elif mode == "job":  # leaves the old result up for a while
         at(1, "Running")
         time.sleep(0.4)
         at(1, f"Done: run {n}")
-elif mode == "reads":  # what arrives in one piece
+elif mode in ("reads", "oldmouse"):  # what arrives in one piece
+    if mode == "oldmouse":
+        sys.stdout.write("\x1b[?1000h")
     at(0, "ready")
     n, got = 0, []
     while True:
@@ -60,6 +62,7 @@ elif mode == "size":
     key()
 elif mode == "messy":  # leaves the terminal raw
     at(0, "ready")
+    sys.stdout.write("\x1b[>1u")
     key()
     sys.exit(0)
 termios.tcsetattr(0, termios.TCSADRAIN, old)

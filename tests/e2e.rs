@@ -99,7 +99,8 @@ fn a_crash_shows_the_traceback_and_fails() {
     let t = Tool::new("crash");
     t.call(&MENU);
     t.expect(&["press", "x"], 1, &["exited with code 1", "ValueError: boom"]);
-    t.expect(&["press", "Down"], 1, &["the app has exited"]);
+    let again = t.expect(&["press", "Down"], 1, &["the app has exited"]);
+    assert!(!again.contains("boom"), "once is enough:\n{again}");
     t.expect(&["replay"], 1, &["exited with code 1", "ValueError: boom"]);
 }
 
@@ -286,7 +287,7 @@ fn the_app_sees_our_terminal_not_the_one_we_were_called_from() {
 fn a_terminal_left_raw_is_noticed() {
     let t = Tool::new("raw");
     t.call(&odd("messy", ""));
-    t.expect(&["press", "x"], 0, &["terminal not restored on exit: still in raw mode"]);
+    t.expect(&["press", "x"], 0, &["terminal not restored on exit: kitty keyboard mode still on, still in raw mode"]);
     t.call(&odd("reads", ""));
     let list = t.call(&["list"]).1;
     assert!(list.contains("raw  running"), "{list}");
@@ -303,4 +304,11 @@ fn pictures_are_pngs() {
         assert!(std::fs::read(&file).unwrap().starts_with(b"\x89PNG"));
     }
     std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn an_app_that_asks_for_the_old_mouse_format_gets_it() {
+    let t = Tool::new("mouse");
+    t.call(&odd("oldmouse", ""));
+    t.expect(&["click", "2,5"], 0, &[r"'\x1b[M &#' '\x1b[M#&#'"]);
 }
