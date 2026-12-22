@@ -609,7 +609,7 @@ impl Server {
                 }
                 let mut moving: Vec<usize> = times.keys().copied().collect();
                 moving.sort_unstable();
-                let animated = moving.len() <= 2 && times.values().all(|n| *n >= 3);
+                let animated = matches!(moving.len(), 1 | 2) && times.values().all(|n| *n >= 3);
                 if animated || start.elapsed() > LONGEST_SETTLE {
                     return Ok(done(moving));
                 }

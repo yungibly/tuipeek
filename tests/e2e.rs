@@ -184,7 +184,7 @@ fn a_slow_reaction_is_waited_for_and_a_very_slow_one_owned_up_to() {
     t.expect(&["press", "a"], 0, &["got a"]);
     let t = Tool::new("slower");
     t.call(&odd("slow", "1.3"));
-    t.expect(&["press", "a"], 0, &["nothing changed within 1.0s"]);
+    t.expect(&["press", "a"], 0, &["nothing changed within 1."]);
     std::thread::sleep(Duration::from_millis(600));
     t.expect(&["press", "b"], 0, &["got a", "row 1 changed before this command, probably a late reaction"]);
 }

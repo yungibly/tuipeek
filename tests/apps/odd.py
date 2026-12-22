@@ -54,7 +54,7 @@ elif mode == "fades":  # clears the screen well before it ends
     key()
     sys.stdout.write("\x1b[2J")
     sys.stdout.flush()
-    time.sleep(0.5)
+    time.sleep(0.65)
 elif mode in ("reads", "oldmouse"):  # what arrives in one piece
     if mode == "oldmouse":
         sys.stdout.write("\x1b[?1000h")
