@@ -1,5 +1,6 @@
 //! Drives real apps through the real binary.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -251,7 +252,7 @@ fn starting_five_at_once_leaves_one() {
     }
     let alive = |marker: &str| {
         let ps = Command::new("ps").args(["-eo", "args"]).output().unwrap();
-        String::from_utf8_lossy(&ps.stdout).lines().filter(|l| l.starts_with("python3") && l.contains(marker)).count()
+        String::from_utf8_lossy(&ps.stdout).lines().filter(|l| l.contains("odd.py") && l.contains(marker)).count()
     };
     assert_eq!(alive(&marker), 1);
     t.call(&["stop"]);
@@ -265,7 +266,8 @@ fn losing_the_terminal_is_an_error_not_an_empty_screen() {
     t.expect(&["press", "c"], 1, &["lost sight of the app"]);
     t.expect(&["look"], 1, &["lost sight of the app"]);
     let app = std::env::temp_dir().join(format!("tp-gone-{}", std::process::id()));
-    std::fs::copy("/bin/cat", &app).unwrap();
+    std::fs::write(&app, "#!/bin/sh\ncat\n").unwrap();
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
     t.call(&["run", app.to_str().unwrap()]);
     std::fs::remove_file(&app).unwrap();
     t.expect(&["replay"], 1, &["could not start"]);

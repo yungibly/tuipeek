@@ -36,15 +36,24 @@ tell which item is selected.
 
 ## Install
 
-Needs Rust 1.90 or newer. Linux and macOS.
+Linux and macOS, on Intel or ARM. One file, nothing else needed:
 
 ```sh
-cargo install --path .
-tuipeek help
+mkdir -p ~/.local/bin && curl -fsSL "https://github.com/yungibly/tuipeek/releases/latest/download/tuipeek-$(uname -s)-$(uname -m).tar.gz" | tar xz -C ~/.local/bin
 ```
 
-To teach your agent, copy `skills/tuipeek` into its skills folder, for example
-`~/.claude/skills/`.
+Or build it, with Rust 1.90 or newer:
+
+```sh
+cargo install --git https://github.com/yungibly/tuipeek
+```
+
+## Tell your agent
+
+`tuipeek help` is one page and all an agent needs. A line like this in your
+`CLAUDE.md` or `AGENTS.md` is enough:
+
+> When you build or change a terminal UI, look at it with `tuipeek` (read `tuipeek help` first).
 
 ## How it works
 
@@ -59,7 +68,7 @@ apps, with recordings and Windows support, use tui-test itself.
 
 ## Limits
 
-- No Windows. macOS should work but has not been tried yet.
+- No Windows.
 - "Settled" means quiet for 120 ms (`--quiet` changes it). An app that pauses
   longer in the middle of its work looks settled, so use `wait` for its result.
 - `replay` repeats real input. Do not use it when the steps have lasting effects,
@@ -72,6 +81,11 @@ apps, with recordings and Windows support, use tui-test itself.
 - Arabic and Indic scripts are not joined up in images, and Chinese, Japanese
   and Korean need a font installed on the machine.
 - It is not a sandbox: the app runs with your rights.
+
+## Releasing
+
+Raise `version` in `Cargo.toml` and push to `main`. If the tests pass on all four
+platforms, GitHub builds and publishes the release.
 
 ## Licence
 

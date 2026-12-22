@@ -17,44 +17,72 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
-tuipeek - see and drive a terminal app. Every command waits for the app to
-settle, then prints what changed. No sleeps, no second command to look.
+tuipeek - see and drive a terminal app while you build it
 
-  tuipeek run [--size 100x30] [--cwd DIR] [--env K=V] CMD [ARGS...]
-                              start the app and show its first screen
-      --light                 as a terminal with a light background
-      --colors 256|16|none    as a terminal with fewer colours
-  tuipeek press KEY...        Enter Escape Tab Up Down*5 ctrl+c shift+Tab q
-  tuipeek type TEXT           key by key (no Enter)
-  tuipeek paste TEXT          all at once, as from the clipboard
-  tuipeek click TEXT | R,C    click on text, or on row,col   [--right --double --nth N]
-  tuipeek drag FROM TO        each is TEXT or R,C   [--hold, then: tuipeek release]
-  tuipeek hover TEXT | R,C
-  tuipeek scroll up|down [N] [at TEXT | R,C]
-  tuipeek wait TEXT           until TEXT is on screen        [--gone] [--timeout SEC]
-  tuipeek do STEP...          several steps, one view at the end:
-                              do press:Down*2 press:Enter wait:Done 'type:hi there'
-                              steps: press type paste click drag(A->B) hover scroll
-                              wait gone sleep(ms) resize
-  tuipeek look                the whole screen again
-          look --color        with the style of every piece of text
-          look --rows 3-9     only those rows (works with --color)
-          look --png FILE     as an image                    [--ruler]
-          look --scrollback   what was printed so far (the last 10,000 lines)
-  tuipeek resize 80x24
-  tuipeek sizes [60x18 200x50 ...] [--show] [--png FILE] [--ruler]
-                              try several sizes; report crashes and broken
-                              borders; --png puts them all in one image
-  tuipeek replay              after a rebuild: restart, repeat every step so far,
-                              and show what looks different
-  tuipeek list | stop [NAME | --all]
+Every command waits for the app to settle, then prints what changed, including
+selection, focus and colour. So never sleep, and never `look` after an action.
 
-Reading the output: rows and cols start at 0. '*' marks rows that changed since
-you last looked. Only changed rows are printed unless much of the screen changed
-(use --full for all of it).
+WHILE BUILDING
+  1. `tuipeek run ./my-app`, then walk to the screen you are working on.
+  2. Edit, rebuild, `tuipeek replay`. It repeats your steps on the new build and
+     shows only what looks different.
+  3. For every screen you design, `look --png F` and open the image. Text cannot
+     show bad colours, or two panes that both look focused.
+  4. Before you call it done: `sizes`, one run with --light, one with
+     --colors 16, and press every key the app advertises, including quit.
 
-Options: -n NAME for a second app; --full; --quiet MS (settle time, default 120).
-Text that starts with -- needs a -- before it: tuipeek type -- --help
+COMMANDS
+  run [--size 100x30] [--cwd DIR] [--env K=V] CMD [ARGS...]
+                      start the app and show its first screen
+      --light         as a terminal with a light background
+      --colors 256|16|none   as a terminal with fewer colours
+  press KEY...        Enter Escape Tab Up Down*5 ctrl+c shift+Tab F5 q
+  type TEXT           key by key (does not press Enter)
+  paste TEXT          all at once, as from the clipboard
+  click TEXT | R,C    on text, or on row,col    [--right --double --nth N]
+  drag FROM TO        each is TEXT or R,C       [--hold, look at it, release]
+  hover TEXT | R,C
+  scroll up|down [N] [at TEXT | R,C]
+  wait TEXT           until TEXT is on screen   [--gone] [--timeout SEC]
+  do STEP...          several steps, one view at the end:
+                        do press:Down*2 press:Enter wait:Done 'type:hi there'
+                      steps: press type paste click drag(A->B) hover scroll wait
+                      gone sleep(ms) resize
+  look                the whole screen again
+      --png FILE      as an image               [--ruler numbers rows and cols]
+      --color         with the style of every piece of text
+      --rows 3-9      only those rows (works with --color)
+      --scrollback    what was printed so far (the last 10,000 lines)
+  sizes [60x18 200x50 ...] [--show] [--png FILE] [--ruler]
+                      try several sizes, report crashes and broken borders;
+                      --png puts all of them in one image
+  resize 80x24
+  replay              restart the app and repeat every step so far
+  list                what is running
+  stop [NAME | --all]
+
+READING THE OUTPUT
+  [main] 100x30  changed rows 2-3 (looks only, same text)
+  new look, same text:
+    row 2 \"Install packages\": reverse -> plain
+    row 3 \"Configure network\": plain -> reverse
+
+  Rows and cols start at 0. Only what changed is printed, unless that is most of
+  the screen; `cols 40-62:` means the rows below it are cut to that part, and in
+  a full view `*` marks changed rows (--full always gives the full view).
+  new look            how a selection or focus moves. If you pressed Down and
+                      see none, the user cannot see the selection either.
+  highlighted         text on its own background: selection, buttons, bars
+  nothing changed     the app ignored it, often a bug, or needs longer
+  STILL CHANGING      a spinner, a clock, or unfinished work: `wait` for it
+  problems            broken or cut off borders, text too faint to read
+  terminal not restored on exit   the user's shell would be left broken
+
+OPTIONS
+  -n NAME       a second app at the same time. If other agents work on this
+                machine too, export TUIPEEK_SESSION=something-unique
+  --quiet MS    how long the screen must rest to count as settled (120)
+  --            before text that starts with --, as in: type -- --help
 Exit codes: 0 ok, 1 something is wrong in the app or a wait failed, 2 bad usage,
 3 no such session.
 ";
@@ -563,6 +591,14 @@ mod tests {
         );
         assert!(step("press:Dwn").unwrap_err().1.contains("Did you mean Down?"));
         assert!(step("Enter").unwrap_err().1.contains("verb:value"));
+    }
+
+    #[test]
+    fn help_names_every_command_and_fits_on_a_page() {
+        for command in ["run", "press", "type", "paste", "click", "drag", "hover", "scroll", "wait", "do", "look", "sizes", "resize", "replay", "list", "stop"] {
+            assert!(HELP.lines().any(|l| l.strip_prefix("  ").is_some_and(|l| l.split(' ').next() == Some(command))), "{command}");
+        }
+        assert!(HELP.lines().all(|l| l.chars().count() <= 80) && HELP.len() < 5000, "{}", HELP.len());
     }
 
     #[test]

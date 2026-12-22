@@ -1,0 +1,60 @@
+# Tests and builds on every push. When the version in Cargo.toml is new, main
+# also becomes a release, and that is what the install command downloads.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # `name` is what `uname -s` and `uname -m` say on that machine.
+        include:
+          - { name: Linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: Linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: Darwin-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: Darwin-x86_64, os: macos-15-intel, target: x86_64-apple-darwin }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - run: cargo test --locked --release --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: tar czf tuipeek-${{ matrix.name }}.tar.gz -C target/${{ matrix.target }}/release tuipeek
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tuipeek-${{ matrix.name }}
+          path: tuipeek-${{ matrix.name }}.tar.gz
+
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release this version, unless it is out already
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released; raise the version in Cargo.toml for a new one"
+            exit 0
+          fi
+          (cd dist && sha256sum *.tar.gz | tee SHA256SUMS)
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --generate-notes
