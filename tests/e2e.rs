@@ -327,3 +327,10 @@ fn one_row_is_a_size_too() {
     t.expect(&["sizes", "20x1", "40x12"], 1, &["20x1", "40x12"]);
     t.expect(&["resize", "1x1"], 2, &["2x1 up to 1000x1000"]);
 }
+
+#[test]
+fn a_pause_to_compute_is_not_the_end_of_a_repaint() {
+    let t = Tool::new("ponders");
+    t.call(&odd("ponders", ""));
+    t.expect(&["press", "x"], 0, &["first half", "second half"]);
+}

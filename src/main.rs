@@ -1,5 +1,6 @@
 //! tuipeek: eyes and hands for coding agents that build terminal apps.
 
+mod busy;
 mod image;
 mod keys;
 mod screen;

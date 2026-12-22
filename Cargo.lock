@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "tuipeek"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fontdb",
  "libc",

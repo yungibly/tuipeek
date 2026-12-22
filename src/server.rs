@@ -1,6 +1,7 @@
 //! One background process per session. It owns the app's terminal, remembers
 //! what the agent last saw, and answers one request at a time.
 
+use crate::busy;
 use crate::image::{self, Shot};
 use crate::keys;
 use crate::screen::{clip, ranges, words, Cell, Found, Mouse, Palette, Region, Restyle, Rgb, Screen, Style};
@@ -170,6 +171,9 @@ const NO_REACTION: Duration = Duration::from_millis(1000);
 const NO_REACTION_BETWEEN: Duration = Duration::from_millis(250);
 /// Many apps hold Escape back for up to a second, to tell it from Alt+key.
 const NO_REACTION_ESCAPE: Duration = Duration::from_millis(1300);
+/// How long the app must be idle as well, and how much extra time a busy one gets.
+const BREATH: Duration = Duration::from_millis(30);
+const BUSY: Duration = Duration::from_millis(400);
 /// How long a screen that just went blank may stay so before we believe it.
 const BLANK: Duration = Duration::from_millis(1000);
 const LONGEST_SETTLE: Duration = Duration::from_millis(3000);
@@ -561,9 +565,17 @@ impl Server {
         let mut last = before.clone();
         let mut changed_at: Option<Instant> = None;
         let mut log: Vec<(Instant, Vec<usize>)> = Vec::new();
+        let mut family: Option<Vec<u32>> = None;
+        let mut busy_at = start;
         loop {
             let screen = self.capture()?;
             let now = Instant::now();
+            if changed_at.is_some() {
+                let app = || self.engine.status().shell_pid.map(busy::family).unwrap_or_default();
+                if busy::working(family.get_or_insert_with(app)) {
+                    busy_at = now;
+                }
+            }
             if !screen.same_as(&last) {
                 let rows = screen.changed_rows(&last).unwrap_or_else(|| (0..screen.rows).collect());
                 log.push((now, rows));
@@ -580,6 +592,8 @@ impl Server {
                 None if start.elapsed() >= reaction => return Ok(done(Vec::new())),
                 // An app that blanks the screen is about to draw or to quit.
                 Some(at) if last.is_blank() && !before.is_blank() && last.exited.is_none() && now - at < BLANK => {}
+                // Resting, but only to work out what to draw next.
+                Some(at) if now - busy_at < BREATH && now - at < quiet + BUSY => {}
                 Some(at) if now - at >= quiet => return Ok(done(Vec::new())),
                 _ => {}
             }

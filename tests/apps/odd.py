@@ -40,6 +40,15 @@ elif mode == "job":  # leaves the old result up for a while
         at(1, "Running")
         time.sleep(0.4)
         at(1, f"Done: run {n}")
+elif mode == "ponders":  # works for a while in the middle of a repaint
+    at(0, "ready")
+    key()
+    at(1, "first half")
+    until = time.time() + 0.3
+    while time.time() < until:
+        pass
+    at(2, "second half")
+    key()
 elif mode == "fades":  # clears the screen well before it ends
     at(0, "ready")
     key()
