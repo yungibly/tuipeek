@@ -40,6 +40,12 @@ elif mode == "job":  # leaves the old result up for a while
         at(1, "Running")
         time.sleep(0.4)
         at(1, f"Done: run {n}")
+elif mode == "fades":  # clears the screen well before it ends
+    at(0, "ready")
+    key()
+    sys.stdout.write("\x1b[2J")
+    sys.stdout.flush()
+    time.sleep(0.5)
 elif mode in ("reads", "oldmouse"):  # what arrives in one piece
     if mode == "oldmouse":
         sys.stdout.write("\x1b[?1000h")

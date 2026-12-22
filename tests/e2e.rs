@@ -312,3 +312,18 @@ fn an_app_that_asks_for_the_old_mouse_format_gets_it() {
     t.call(&odd("oldmouse", ""));
     t.expect(&["click", "2,5"], 0, &[r"'\x1b[M &#' '\x1b[M#&#'"]);
 }
+
+#[test]
+fn an_app_that_clears_the_screen_before_it_ends_is_seen_to_exit() {
+    let t = Tool::new("fades");
+    t.call(&odd("fades", ""));
+    t.expect(&["press", "q"], 0, &["the app exited with code 0"]);
+}
+
+#[test]
+fn one_row_is_a_size_too() {
+    let t = Tool::new("tiny");
+    t.call(&MENU);
+    t.expect(&["sizes", "20x1", "40x12"], 1, &["20x1", "40x12"]);
+    t.expect(&["resize", "1x1"], 2, &["2x1 up to 1000x1000"]);
+}

@@ -126,6 +126,32 @@ impl Response {
     }
 }
 
+/// Put lines back together that the terminal had to break at its right edge.
+/// A space right at the edge is not kept there, hence the one column of slack.
+fn unwrapped(lines: &[&str], cols: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut joins = None;
+    for line in lines {
+        let line = line.trim_end();
+        let filled = line.chars().count();
+        match (joins, out.last_mut()) {
+            (Some(gap), Some(last)) => {
+                last.push_str(gap);
+                last.push_str(line);
+            }
+            _ => out.push(line.to_string()),
+        }
+        let border = line.ends_with(|c| ('\u{2500}'..='\u{259f}').contains(&c));
+        joins = match filled {
+            _ if border || cols < 2 => None,
+            n if n >= cols => Some(""),
+            n if n + 1 == cols && n > 0 => Some(" "),
+            _ => None,
+        };
+    }
+    out
+}
+
 // Mouse codes, as terminals send them.
 const LEFT: u8 = 0;
 const RIGHT: u8 = 2;
@@ -144,6 +170,8 @@ const NO_REACTION: Duration = Duration::from_millis(1000);
 const NO_REACTION_BETWEEN: Duration = Duration::from_millis(250);
 /// Many apps hold Escape back for up to a second, to tell it from Alt+key.
 const NO_REACTION_ESCAPE: Duration = Duration::from_millis(1300);
+/// How long a screen that just went blank may stay so before we believe it.
+const BLANK: Duration = Duration::from_millis(1000);
 const LONGEST_SETTLE: Duration = Duration::from_millis(3000);
 const FIRST_PAINT: Duration = Duration::from_millis(8000);
 const UNUSED_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
@@ -268,7 +296,9 @@ impl Shared {
         let request: Request = match serde_json::from_str(&line) {
             Ok(request) => request,
             Err(e) => {
-                let _ = reply(&stream, &Response::fail(format!("bad request: {e}\n")));
+                let _ = reply(&stream, &Response::fail(format!(
+                    "this session was started by another version of tuipeek ({e}). `tuipeek stop`, then `tuipeek run` again.\n"
+                )));
                 return;
             }
         };
@@ -548,6 +578,8 @@ impl Server {
             };
             match changed_at {
                 None if start.elapsed() >= reaction => return Ok(done(Vec::new())),
+                // An app that blanks the screen is about to draw or to quit.
+                Some(at) if last.is_blank() && !before.is_blank() && last.exited.is_none() && now - at < BLANK => {}
                 Some(at) if now - at >= quiet => return Ok(done(Vec::new())),
                 _ => {}
             }
@@ -924,11 +956,14 @@ impl Server {
         let shown = rows.map_or(0..last, |(a, b)| a..(b + 1).min(last));
         let mut extra = Vec::new();
         if color {
-            extra.push(format!("styles, left to right (plain = {}):", settled.screen.base().describe(&Style::default())));
+            extra.push(format!("styles, left to right (whatever is not listed is {}):", settled.screen.base().describe(&Style::default())));
+            if rows.is_none() {
+                extra.extend(settled.screen.frames().into_iter().map(|f| format!("  {f}")));
+            }
             for r in shown.clone() {
                 let runs = settled.screen.runs(r);
-                if runs.iter().any(|(_, style)| style != "plain") {
-                    let list: Vec<String> = runs.iter().map(|(t, s)| format!("{t:?} {s}")).collect();
+                if !runs.is_empty() {
+                    let list: Vec<String> = runs.iter().map(|(t, s)| format!("{t} {s}")).collect();
                     extra.push(format!("{r:>3}  {}", list.join(" | ")));
                 }
             }
@@ -1159,6 +1194,8 @@ impl Server {
             _ => String::new(),
         };
         let lines: Vec<&str> = text.trim_end().lines().collect();
+        // An error message in a narrow window is unreadable in pieces.
+        let lines = if screen.exited == Some(0) { lines.iter().map(|l| l.to_string()).collect() } else { unwrapped(&lines, screen.cols) };
         let from = lines.len().saturating_sub(40);
         let mut out = String::new();
         if from > 0 {
@@ -1249,8 +1286,11 @@ impl Server {
                     None => kinds.push((kind, vec![x])),
                 }
             }
-            // Past a handful it is a recolour (a dimmed background, a theme).
-            let limit = if kinds.len() > 8 { 3 } else { 8 };
+            // Half the screen at once is a recolour (dimmed behind a window, a
+            // new theme), where a sample says as much as the full list.
+            let mut rows: Vec<usize> = restyled.iter().map(|x| x.row).collect();
+            rows.dedup();
+            let limit = if kinds.len() > 8 || rows.len() * 2 > now.rows { 2 } else { 8 };
             for (kind, list) in kinds.iter().take(limit) {
                 let mut places: Vec<String> = list.iter().take(3).map(|x| format!("row {} {}", x.row, x.what)).collect();
                 if list.len() > 3 {
@@ -1282,7 +1322,12 @@ impl Server {
         }
         // Repeating a known problem after every key would only be noise.
         let known = if asked { Vec::new() } else { before.problems() };
-        let problems: Vec<_> = now.problems().into_iter().filter(|p| !known.contains(p)).collect();
+        // The same text in other colours, or the same colours on other text.
+        let same = |a: &str, b: &str| match (a.split_once(" (#"), b.split_once(" (#")) {
+            (Some(a), Some(b)) => a.0 == b.0 || a.1 == b.1,
+            _ => a == b,
+        };
+        let problems: Vec<_> = now.problems().into_iter().filter(|p| !known.iter().any(|k| same(k, p))).collect();
         if !problems.is_empty() {
             out.push_str("problems:\n");
             for p in problems.iter().take(8) {
@@ -1359,5 +1404,14 @@ fn human(d: Duration) -> String {
         format!("{}ms", d.as_millis())
     } else {
         format!("{:.1}s", d.as_secs_f64())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_message_broken_by_a_narrow_window_is_put_back_together() {
+        let lines = ["Trace", "  File \"ab", "c.py\", in", "draw", "│ box    │", "end"];
+        assert_eq!(super::unwrapped(&lines, 10), ["Trace", "  File \"abc.py\", in draw", "│ box    │", "end"]);
     }
 }

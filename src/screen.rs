@@ -668,24 +668,57 @@ impl Screen {
         out
     }
 
-    /// Style runs of one row, for `look --color`.
+    /// The text of one row that is not plain, for `look --color`. Borders are
+    /// left out (see `frames`), and blanks belong to the text beside them.
     pub fn runs(&self, r: usize) -> Vec<(String, String)> {
         let (row, base) = (self.row(r), self.base());
+        let border = |c: usize| arms(self.glyph(r, c)).any();
         let mut out: Vec<(String, String)> = Vec::new();
         let mut c = 0;
         while c < row.len() {
+            if border(c) {
+                c += 1;
+                continue;
+            }
             let start = c;
-            while c < row.len() && row[c].style == row[start].style {
+            let mut lead: Option<usize> = None;
+            while c < row.len() && !border(c) && row[c].style.fill() == row[start].style.fill() {
+                if !row[c].ch.trim().is_empty() {
+                    if lead.is_some_and(|l| row[l].style != row[c].style) {
+                        break;
+                    }
+                    lead = lead.or(Some(c));
+                }
                 c += 1;
             }
             let text: String = row[start..c].iter().map(|x| x.ch.as_str()).collect();
-            let style = row[start].style.describe(&base);
-            if text.trim().is_empty() && style == "plain" {
-                continue;
+            match lead {
+                Some(l) => {
+                    let style = row[l].style.describe(&base);
+                    if style != "plain" {
+                        out.push((format!("{:?}", clip(&words(&text), 40)), style));
+                    }
+                }
+                None if row[start].style.fill() != (false, &CellColor::Default) => {
+                    let blank = Style { fg: base.fg.clone(), ..row[start].style.clone() };
+                    out.push((format!("{} blank", c - start), blank.describe(&base)));
+                }
+                None => {}
             }
-            out.push((clip(text.trim(), 40), style));
         }
         out
+    }
+
+    /// The colour of every frame, for `look --color`.
+    pub fn frames(&self) -> Vec<String> {
+        let base = self.base();
+        self.boxes()
+            .iter()
+            .map(|b| {
+                let title: String = self.row(b.top)[b.left..=b.right].iter().map(|c| c.ch.as_str()).collect();
+                format!("row {} frame {:?} {}", b.top, words(&title), self.row(b.top)[b.left].style.describe(&base))
+            })
+            .collect()
     }
 
     /// Numbered rows from `rows`. Repeated rows are folded.
@@ -1100,6 +1133,16 @@ mod tests {
             cells.extend(row);
         }
         Screen { cols, rows: lines.len(), cells, ..Default::default() }
+    }
+
+    #[test]
+    fn style_listing_skips_plain_text_borders_and_gaps() {
+        let mut s = screen(&["│ name      size │", "│ a.txt     1 KB │"]);
+        reverse(&mut s, 1, 1..17);
+        assert_eq!(s.runs(0), []);
+        assert_eq!(s.runs(1), [("\"a.txt 1 KB\"".to_string(), "reverse".to_string())]);
+        reverse(&mut s, 0, 6..9);
+        assert_eq!(s.runs(0), [("3 blank".to_string(), "reverse".to_string())]);
     }
 
     fn reverse(s: &mut Screen, row: usize, cols: std::ops::Range<usize>) {

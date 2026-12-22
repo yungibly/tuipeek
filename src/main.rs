@@ -50,7 +50,7 @@ COMMANDS
                       gone sleep(ms) resize
   look                the whole screen again
       --png FILE      as an image               [--ruler numbers rows and cols]
-      --color         with the style of every piece of text
+      --color         and the style of all text that is not plain
       --rows 3-9      only those rows (works with --color)
       --scrollback    what was printed so far (the last 10,000 lines)
   sizes [60x18 200x50 ...] [--show] [--png FILE] [--ruler]
@@ -69,7 +69,8 @@ READING THE OUTPUT
 
   Rows and cols start at 0. Only what changed is printed, unless that is most of
   the screen; `cols 40-62:` means the rows below it are cut to that part, and in
-  a full view `*` marks changed rows (--full always gives the full view).
+  a full view `*` marks changed rows (--full always gives the full view). So
+  text left over beside a change is not shown: use `look` to check for that.
   new look            how a selection or focus moves. If you pressed Down and
                       see none, the user cannot see the selection either.
   highlighted         text on its own background: selection, buttons, bars
@@ -186,7 +187,8 @@ fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, Fail> {
 fn size(text: &str) -> Result<(u16, u16), Fail> {
     let parsed = text.split_once(['x', 'X']).and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)));
     match parsed {
-        Some((c, r)) if (2..=1000).contains(&c) && (2..=1000).contains(&r) => Ok((c, r)),
+        Some((c, r)) if (2..=1000).contains(&c) && (1..=1000).contains(&r) => Ok((c, r)),
+        Some(_) => Err(usage(format!("{text} is out of range: 2x1 up to 1000x1000"))),
         _ => Err(usage(format!("size should look like 100x30 (columns x rows), not {text:?}"))),
     }
 }
