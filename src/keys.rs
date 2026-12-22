@@ -58,6 +58,11 @@ fn named(key: &str) -> Option<String> {
         "ins" => "Insert".into(),
         "bs" => "Backspace".into(),
         "esc" => "Escape".into(),
+        // As browsers and other tools call them.
+        "arrowup" | "uparrow" => "Up".into(),
+        "arrowdown" | "downarrow" => "Down".into(),
+        "arrowleft" | "leftarrow" => "Left".into(),
+        "arrowright" | "rightarrow" => "Right".into(),
         "return" | "cr" => "Enter".into(),
         _ => NAMED.iter().find(|n| n.eq_ignore_ascii_case(&lower))?.to_string(),
     })

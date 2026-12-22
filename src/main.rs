@@ -7,7 +7,7 @@ mod screen;
 mod server;
 
 use serde::{Deserialize, Serialize};
-use server::{Launch, Pace, Picture, Request, Response, Step, Target};
+use server::{Launch, Pace, Picture, Request, Response, Step, Target, View};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -45,7 +45,8 @@ COMMANDS
   hover TEXT | R,C
   scroll up|down [N] [at TEXT | R,C]
   wait TEXT           until TEXT is on screen   [--gone] [--timeout SEC]
-  do STEP...          several steps, one view at the end:
+  do STEP...          several steps, one view at the end, and the problems seen
+                      on the way:
                         do press:Down*2 press:Enter wait:Done 'type:hi there'
                       steps: press type paste click drag(A->B) hover scroll wait
                       gone sleep(ms) resize
@@ -84,6 +85,8 @@ OPTIONS
   -n NAME       a second app at the same time. If other agents work on this
                 machine too, export TUIPEEK_SESSION=something-unique
   --quiet MS    how long the screen must rest to count as settled (120)
+  --brief       one line and what is wrong, nothing else: for scripts that run
+                many commands
   --            before text that starts with --, as in: type -- --help
 Exit codes: 0 ok, 1 something is wrong in the app or a wait failed, 2 bad usage,
 3 no such session.
@@ -141,7 +144,7 @@ impl Args {
         while let Some(arg) = args.next() {
             if arg == "--" {
                 out.words.extend(args.by_ref());
-            } else if arg == "--full" || flags.contains(&arg.as_str()) {
+            } else if arg == "--full" || arg == "--brief" && !matches!(command, "look" | "sizes" | "replay" | "list" | "stop") || flags.contains(&arg.as_str()) {
                 out.flags.push(arg);
                 after_option = !out.words.is_empty();
             } else if ["-n", "--quiet", "--timeout"].contains(&arg.as_str()) || values.contains(&arg.as_str()) {
@@ -255,7 +258,12 @@ fn parse(command: &str, args: &mut Args) -> Result<Request, Fail> {
             Some(s) => return Err(usage(format!("--timeout {s} is not a sensible number of seconds"))),
         },
     };
-    let full = args.flag("--full");
+    let view = match (args.flag("--full"), args.flag("--brief")) {
+        (true, true) => return Err(usage("--full and --brief do not go together")),
+        (true, false) => View::Full,
+        (false, true) => View::Brief,
+        (false, false) => View::Changes,
+    };
     let picture = args.value("--png").map(|path| Picture {
         path: std::path::absolute(path).map_or(path.to_string(), |p| p.display().to_string()),
         ruler: args.flag("--ruler"),
@@ -294,7 +302,7 @@ fn parse(command: &str, args: &mut Args) -> Result<Request, Fail> {
             if steps.is_empty() {
                 return Err(usage("do needs steps, for example: do press:Down press:Enter wait:Done"));
             }
-            return Ok(Request::Do { steps, wait, full });
+            return Ok(Request::Do { steps, wait, view });
         }
         "look" => {
             let rows = args.value("--rows").map(|v| {
@@ -318,7 +326,7 @@ fn parse(command: &str, args: &mut Args) -> Result<Request, Fail> {
         "replay" => return Ok(Request::Replay { wait }),
         other => return Err(usage(format!("unknown command {other:?}"))),
     };
-    Ok(Request::Do { steps: vec![step], wait, full })
+    Ok(Request::Do { steps: vec![step], wait, view })
 }
 
 /// Check key names before anything is sent, so a typo has no side effects.

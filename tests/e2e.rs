@@ -334,3 +334,43 @@ fn a_pause_to_compute_is_not_the_end_of_a_repaint() {
     t.call(&odd("ponders", ""));
     t.expect(&["press", "x"], 0, &["first half", "second half"]);
 }
+
+#[test]
+fn earlier_output_wrapped_by_the_terminal_is_not_the_apps_layout() {
+    let t = Tool::new("inline");
+    let app = ["run", "--size", "80x16", "python3", "tests/apps/inline.py"];
+    t.call(&app);
+    let out = t.expect(&["sizes", "60x18", "80x24", "120x30", "80x6"], 0, &[
+        "60x18: ok", "80x24: ok", "120x30: ok", "80x6: ok", "earlier output, not checked", "stray lines", "> type here",
+    ]);
+    assert!(!out.contains("runs off"), "{out}");
+    assert!(!t.expect(&["look"], 0, &["prompt"]).contains("problems"));
+    assert!(!t.expect(&["resize", "80x30"], 0, &["card 1"]).contains("problems"));
+    // Half a card at the top is scrolling, not a view that is too tall.
+    assert!(!t.expect(&["press", "Enter"], 0, &["card 4"]).contains("cut off"));
+
+    // Nor is what a shell shows.
+    t.call(&["run", "--size", "60x12", "sh", "-c", "seq -s ' ' 40; cat"]);
+    t.expect(&["sizes", "50x12"], 0, &["50x12: ok", "same as before"]);
+
+    t.call(&[&app[..], &["broken"]].concat());
+    t.expect(&["sizes", "60x18"], 1, &["right border drawn 1 col too far left"]);
+}
+
+#[test]
+fn brief_is_one_line_and_what_is_wrong() {
+    let t = Tool::new("brief");
+    t.call(&MENU);
+    let out = t.expect(&["press", "ArrowDown", "--brief"], 0, &["changed rows"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let out = t.expect(&["resize", "50x12", "--brief"], 0, &["50x12"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+}
+
+#[test]
+fn several_steps_report_what_was_wrong_on_the_way() {
+    let t = Tool::new("glitch");
+    t.call(&odd("glitch", ""));
+    let out = t.expect(&["do", "press:a", "press:b", "--brief"], 0, &["problem on the way, after press a: box at row 0", "too far right"]);
+    assert!(!out.contains("problems:"), "{out}");
+}

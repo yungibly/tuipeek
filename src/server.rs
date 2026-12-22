@@ -6,7 +6,7 @@ use crate::image::{self, Shot};
 use crate::keys;
 use crate::screen::{clip, ranges, words, Cell, Found, Mouse, Palette, Region, Restyle, Rgb, Screen, Style};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,7 +19,7 @@ use tui_test::{Engine, KeyAction, Operation, OperationResult};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
     Start(Launch),
-    Do { steps: Vec<Step>, wait: Pace, full: bool },
+    Do { steps: Vec<Step>, wait: Pace, view: View },
     Look { color: bool, scrollback: bool, rows: Option<(usize, usize)>, image: Option<Picture> },
     Sizes { sizes: Vec<(u16, u16)>, show: bool, image: Option<Picture> },
     Replay { wait: Pace },
@@ -58,6 +58,15 @@ pub struct Launch {
     pub light: bool,
     /// Pretend to have only this many colours; 0 is none, absent is all.
     pub colors: Option<u16>,
+}
+
+/// How much an answer shows.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum View {
+    /// One line, and whatever is wrong.
+    Brief,
+    Changes,
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -153,6 +162,31 @@ fn unwrapped(lines: &[&str], cols: usize) -> Vec<String> {
     out
 }
 
+/// The same problem, or the same text in other colours, or the same colours on
+/// other text.
+fn same_problem(a: &str, b: &str) -> bool {
+    match (a.split_once(" (#"), b.split_once(" (#")) {
+        (Some(a), Some(b)) => a.0 == b.0 || a.1 == b.1,
+        _ => a == b,
+    }
+}
+
+/// The lines in `these` that `those` does not have, or not as often.
+fn beyond(these: &[String], those: &[String]) -> Vec<String> {
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    for line in those {
+        *left.entry(line).or_default() += 1;
+    }
+    let spare = |line: &&String| match left.get_mut(line.as_str()) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            false
+        }
+        _ => true,
+    };
+    these.iter().filter(spare).cloned().collect()
+}
+
 // Mouse codes, as terminals send them.
 const LEFT: u8 = 0;
 const RIGHT: u8 = 2;
@@ -186,6 +220,9 @@ struct Settled {
     took: Duration,
     /// Rows that never stopped moving (spinners, clocks, progress).
     moving: Vec<usize>,
+    /// After a resize: so many rows at the top are earlier output, which the
+    /// terminal wrapped anew and the app did not draw again.
+    history: usize,
 }
 
 struct Server {
@@ -204,6 +241,8 @@ struct Server {
     history: Vec<Past>,
     /// Where the last step ended, and when. The app may move on by itself.
     landed: (Screen, Instant),
+    /// Lines the app was done with, as the terminal wrapped them on a resize.
+    rewrapped: HashSet<String>,
     /// The last input, and the screen just before it.
     input: Option<(String, Screen)>,
     /// The last answer was that nothing changed; a reaction may still come.
@@ -393,6 +432,7 @@ impl Server {
             held: None,
             history: Vec::new(),
             landed: (Screen::default(), Instant::now()),
+            rewrapped: HashSet::new(),
             input: None,
             quiet: false,
             notes: Vec::new(),
@@ -400,13 +440,14 @@ impl Server {
         server.spawn()?;
         let settled = server.first_paint()?;
         server.landed = (settled.screen.clone(), Instant::now());
-        let out = server.report(&settled, true, &[]);
+        let out = server.report(&settled, View::Full, &[]);
         let code = crashed(&settled.screen);
         Ok((server, Response { code, out }))
     }
 
     fn spawn(&mut self) -> Result<(), String> {
         self.held = None;
+        self.rewrapped.clear();
         self.down = self.try_spawn().err();
         self.down.clone().map_or(Ok(()), Err)
     }
@@ -587,6 +628,7 @@ impl Server {
                 took: changed_at.map_or(start.elapsed(), |t| t - start),
                 moving,
                 screen: last.clone(),
+                history: 0,
             };
             match changed_at {
                 None if start.elapsed() >= reaction => return Ok(done(Vec::new())),
@@ -637,7 +679,7 @@ impl Server {
 
     fn try_handle(&mut self, request: Request) -> Result<Response, String> {
         match request {
-            Request::Do { steps, wait, full } => self.act(steps, wait, full),
+            Request::Do { steps, wait, view } => self.act(steps, wait, view),
             Request::Look { color, scrollback, rows, image } => self.look(color, scrollback, rows, image),
             Request::Sizes { sizes, show, image } => self.sizes(&sizes, show, image),
             Request::Replay { wait } => self.replay(wait),
@@ -645,7 +687,7 @@ impl Server {
         }
     }
 
-    fn act(&mut self, steps: Vec<Step>, pace: Pace, full: bool) -> Result<Response, String> {
+    fn act(&mut self, steps: Vec<Step>, pace: Pace, view: View) -> Result<Response, String> {
         let quiet = Duration::from_millis(pace.quiet_ms);
         // Keys are pressed one at a time, as a person would, so that each one
         // can be seen to work or not.
@@ -660,6 +702,8 @@ impl Server {
         let mut ignored: Vec<String> = Vec::new();
         let mut unanswered = false;
         let count = steps.len();
+        let known = if count > 1 { self.problems(&self.seen) } else { Vec::new() };
+        let mut passing: Vec<(String, String)> = Vec::new();
         for (i, step) in steps.into_iter().enumerate() {
             let before = self.capture()?;
             if let Some(code) = before.exited {
@@ -707,6 +751,13 @@ impl Server {
                             ignored.push(step.describe());
                         }
                     }
+                    if i + 1 < count && now.screen.exited.is_none() {
+                        for p in self.problems(&now.screen) {
+                            if !known.iter().chain(passing.iter().map(|(_, p)| p)).any(|k| same_problem(k, &p)) {
+                                passing.push((step.describe(), p));
+                            }
+                        }
+                    }
                     self.landed = (now.screen.clone(), Instant::now());
                     self.history.push(Past { step, took: began.elapsed(), moved_on });
                     settled = Some(now);
@@ -714,7 +765,7 @@ impl Server {
                 Err(why) => {
                     let place = if count > 1 { format!("step {} of {count}, ", i + 1) } else { String::new() };
                     let now = self.settle(&before, Duration::ZERO, quiet)?;
-                    let view = self.report(&now, full, &[]);
+                    let view = self.report(&now, view, &[]);
                     return Ok(Response::fail(format!("FAILED {place}{}: {why}\n{view}", step.describe())));
                 }
             }
@@ -724,7 +775,12 @@ impl Server {
                 if !ignored.is_empty() {
                     self.notes.push(format!("no visible reaction to: {}", ignored.join(", ")));
                 }
-                let mut out = self.report(&settled, full, &[]);
+                let last = self.problems(&settled.screen);
+                passing.retain(|(_, p)| !last.iter().any(|l| same_problem(l, p)));
+                for (step, p) in passing.iter().take(6) {
+                    self.notes.push(format!("problem on the way, after {step}: {p}"));
+                }
+                let mut out = self.report(&settled, view, &[]);
                 for note in self.notes.drain(..) {
                     out.push_str(&format!("note: {note}\n"));
                 }
@@ -986,7 +1042,7 @@ impl Server {
             extra.push(String::new());
             return Ok(Response::ok(settled.screen.numbered(shown, &[]) + &extra.join("\n")));
         }
-        Ok(Response::ok(self.report(&settled, true, &extra)))
+        Ok(Response::ok(self.report(&settled, View::Full, &extra)))
     }
 
     /// The app died while its terminal was being resized: say so, and bring it
@@ -1015,6 +1071,7 @@ impl Server {
         if before.screen.exited.is_some() {
             return Err("the app has exited; start it again with `tuipeek replay`".into());
         }
+        let printed = self.printed();
         let mut moving = before.moving;
         let mut drawn = before.screen.extent();
         let mut out = String::new();
@@ -1038,13 +1095,16 @@ impl Server {
             }
             let (w, h) = screen.extent();
             let cut = drawn.0 > cols as usize || drawn.1 > rows as usize;
-            if !settled.changed && cut {
+            // Ordinary output is wrapped by the terminal, never cut.
+            if !settled.changed && cut && screen.alternate {
                 notes.push("the app did not adapt to this size: part of it is cut off".to_string());
             }
             drawn = (w, h);
-            notes.extend(screen.problems());
+            notes.extend(self.problems(&screen));
             bad |= !notes.is_empty();
-            let used = if (w, h) == (cols as usize, rows as usize) {
+            let used = if settled.history > 0 {
+                format!("  ({}: earlier output, not checked)", ranges(&(0..settled.history).collect::<Vec<_>>()))
+            } else if (w, h) == (cols as usize, rows as usize) || !screen.alternate {
                 String::new()
             } else {
                 format!("  (draws on {w}x{h} of it)")
@@ -1076,6 +1136,8 @@ impl Server {
                 .collect();
             out.push_str(&if differ.is_empty() {
                 format!("back at {cols}x{rows}: same as before\n")
+            } else if !back.screen.alternate {
+                self.leftovers(&printed, &moving, &before.screen, &back.screen)
             } else {
                 format!(
                     "back at {cols}x{rows}: {} not the same as before (scrolled, a clock, leftovers, or state lost on resize?)\n",
@@ -1090,14 +1152,91 @@ impl Server {
         Ok(Response { code: i32::from(bad), out })
     }
 
+    /// Everything printed so far, scrolled away or not, without empty lines.
+    fn printed(&self) -> Vec<String> {
+        match self.engine.execute(Operation::Text { full: true }) {
+            Ok(OperationResult::Text(text)) => {
+                text.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.is_empty()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// An app without a screen of its own is back at its first size. Rows have
+    /// moved, which is fine. Lines that were not there before are not: usually
+    /// the app erased fewer rows than its old output took up once wrapped.
+    fn leftovers(&self, old: &[String], moving: &[usize], before: &Screen, now: &Screen) -> String {
+        let lively: Vec<String> = [before, now].iter().flat_map(|s| moving.iter().map(|r| s.row_text(*r).trim_end().to_string())).collect();
+        let new = self.printed();
+        let differ = |a: &[String], b: &[String]| -> Vec<String> {
+            beyond(a, b).into_iter().filter(|l| !lively.contains(l)).collect()
+        };
+        let sample = |lines: &[String]| {
+            let mut shown: Vec<String> = lines.iter().map(|l| words(l)).filter(|l| !l.is_empty()).collect();
+            shown.sort();
+            shown.dedup();
+            if shown.is_empty() {
+                return "only borders".to_string();
+            }
+            shown.iter().take(3).map(|l| format!("{:?}", clip(l, 40))).collect::<Vec<_>>().join(", ")
+        };
+        let (extra, gone) = (differ(&new, old), differ(old, &new));
+        let mut out = format!("back at {}x{}: ", now.cols, now.rows);
+        if extra.is_empty() && gone.is_empty() {
+            return out + "same as before, only scrolled\n";
+        }
+        if !extra.is_empty() {
+            out.push_str(&format!(
+                "resizing left {} stray line{} above the app, which the user sees: {}\n",
+                extra.len(), if extra.len() == 1 { "" } else { "s" }, sample(&extra)
+            ));
+        }
+        if !gone.is_empty() {
+            let start = if extra.is_empty() { "" } else { "  and " };
+            out.push_str(&format!(
+                "{start}{} line{} from before {} gone: {}\n",
+                gone.len(), if gone.len() == 1 { "" } else { "s" }, if gone.len() == 1 { "is" } else { "are" }, sample(&gone)
+            ));
+        }
+        out
+    }
+
+    /// What is wrong on a screen, but not with lines that the terminal broke
+    /// in two after the app was done with them.
+    fn problems(&self, screen: &Screen) -> Vec<String> {
+        let mut found = screen.problems();
+        if !screen.alternate && !self.rewrapped.is_empty() {
+            found.retain(|p| {
+                let row = p.strip_prefix("box at row").and_then(|p| {
+                    p.trim_start_matches(['s', ' ']).split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+                });
+                !row.is_some_and(|r: usize| r < screen.rows && self.rewrapped.contains(&screen.row_text(r)))
+            });
+        }
+        found
+    }
+
     fn resize_to(&mut self, cols: u16, rows: u16, quiet: Duration) -> Result<Settled, String> {
         let before = self.capture()?;
+        let printed = self.printed();
         self.engine.execute(Operation::Resize { cols, rows }).map_err(|e| e.to_string())?;
         self.size = (cols, rows);
         // The grid changes size at once; the app redraws a moment later.
         let resized = self.capture()?;
         let base = if (before.cols, before.rows) == (cols as usize, rows as usize) { &before } else { &resized };
-        self.settle(base, NO_REACTION, quiet.max(Duration::from_millis(150)))
+        let mut settled = self.settle(base, NO_REACTION, quiet.max(Duration::from_millis(150)))?;
+        // An app that draws nothing at all has not adapted: check everything.
+        if !settled.screen.alternate && before.cols != cols as usize {
+            let screen = &settled.screen;
+            let history = screen.rewrapped_from(&printed, before.cols);
+            // Includes what has scrolled away and may come back into view.
+            self.rewrapped = if history.is_some() { self.printed().into_iter().collect() } else { HashSet::new() };
+            settled.history = history.unwrap_or(0);
+            for r in settled.history..screen.rows {
+                self.rewrapped.remove(&screen.row_text(r));
+            }
+        }
+        Ok(settled)
     }
 
     /// Start the app afresh and walk through the recorded steps. Waits that no
@@ -1175,7 +1314,7 @@ impl Server {
             Err(why) => {
                 let now = self.capture()?;
                 let settled = self.settle(&now, Duration::ZERO, Duration::from_millis(60))?;
-                let view = if now.exited.is_some() { String::new() } else { self.report(&settled, true, &[]) };
+                let view = if now.exited.is_some() { String::new() } else { self.report(&settled, View::Full, &[]) };
                 self.seen = now;
                 return Err(format!("restarted, but {why}\n{}", view.trim_end()));
             }
@@ -1198,7 +1337,7 @@ impl Server {
         }
         settled.changed = true;
         let code = crashed(&settled.screen);
-        let view = self.report(&settled, false, &[]);
+        let view = self.report(&settled, View::Changes, &[]);
         Ok(Response { code, out: head + &view })
     }
 
@@ -1225,8 +1364,9 @@ impl Server {
     }
 
     /// The one view every command answers with.
-    fn report(&mut self, settled: &Settled, full: bool, extra: &[String]) -> String {
+    fn report(&mut self, settled: &Settled, view: View, extra: &[String]) -> String {
         let now = &settled.screen;
+        let full = view == View::Full;
         let before = std::mem::replace(&mut self.seen, now.clone());
         if let Some(code) = now.exited {
             let signal = now.signal.as_ref().map(|s| format!(", signal {s}")).unwrap_or_default();
@@ -1266,7 +1406,9 @@ impl Server {
             head.push_str(&format!("  STILL CHANGING on {}", ranges(&settled.moving)));
         }
         let mut out = head + "\n";
-        if full {
+        if view == View::Brief {
+            // The line above is all.
+        } else if full {
             let marks = if changed.is_some() && rows.len() < now.rows { rows.as_slice() } else { &[] };
             out.push_str(&now.numbered(0..now.rows, marks));
         } else {
@@ -1285,7 +1427,7 @@ impl Server {
         }
 
         let mut restyled = Vec::new();
-        if changed.is_some() && !before.cells.is_empty() {
+        if changed.is_some() && !before.cells.is_empty() && view != View::Brief {
             restyled = now.restyled(&before);
             restyled.retain(|x| steady.contains(&x.row));
         }
@@ -1322,7 +1464,7 @@ impl Server {
             .into_iter()
             .filter(|h| !old.contains(h) && !restyled.iter().any(|x| x.row == h.row))
             .collect();
-        if !highlights.is_empty() {
+        if !highlights.is_empty() && view != View::Brief {
             out.push_str("highlighted:\n");
             for h in highlights.iter().take(10) {
                 out.push_str(&format!("  row {} {:?} ({})\n", h.row, h.text, h.style));
@@ -1331,17 +1473,12 @@ impl Server {
                 out.push_str(&format!("  and {} more\n", highlights.len() - 10));
             }
         }
-        if let Some((row, col)) = now.cursor {
+        if let Some((row, col)) = now.cursor.filter(|_| view != View::Brief) {
             out.push_str(&format!("cursor at {row},{col}\n"));
         }
         // Repeating a known problem after every key would only be noise.
-        let known = if asked { Vec::new() } else { before.problems() };
-        // The same text in other colours, or the same colours on other text.
-        let same = |a: &str, b: &str| match (a.split_once(" (#"), b.split_once(" (#")) {
-            (Some(a), Some(b)) => a.0 == b.0 || a.1 == b.1,
-            _ => a == b,
-        };
-        let problems: Vec<_> = now.problems().into_iter().filter(|p| !known.iter().any(|k| same(k, p))).collect();
+        let known = if asked { Vec::new() } else { self.problems(&before) };
+        let problems: Vec<_> = self.problems(now).into_iter().filter(|p| !known.iter().any(|k| same_problem(k, p))).collect();
         if !problems.is_empty() {
             out.push_str("problems:\n");
             for p in problems.iter().take(8) {

@@ -250,6 +250,15 @@ impl Screen {
         self.cells.iter().all(|c| c.ch.trim().is_empty())
     }
 
+    /// How many rows at the top are earlier output that the terminal wrapped
+    /// anew for this width. `old` is everything printed before, `cols` wide,
+    /// so such a row is always a piece of it. None if that goes for all rows:
+    /// then the app drew nothing for this size.
+    pub fn rewrapped_from(&self, old: &[String], cols: usize) -> Option<usize> {
+        let old: String = old.iter().map(|line| line.clone() + &" ".repeat(cols.saturating_sub(line.chars().count()))).collect();
+        (0..self.rows).find(|r| !old.contains(self.row_text(*r).as_str()))
+    }
+
     /// Same picture: what is drawn, where the cursor is, whether it still runs.
     pub fn same_as(&self, other: &Screen) -> bool {
         self.cols == other.cols
@@ -856,6 +865,10 @@ impl Screen {
                 if height == 0 || boxes.iter().any(|b| b.holds(top.saturating_sub(1), c) || b.holds(top, c)) {
                     continue;
                 }
+                // Without a screen of its own, an app's output just scrolls away.
+                if top == 0 && !self.alternate {
+                    continue;
+                }
                 out.push(if top == 0 {
                     format!("box at rows 0-{r}, cols {c}-{right}: its top is cut off, the app draws more rows than the screen has")
                 } else {
@@ -1136,6 +1149,18 @@ mod tests {
     }
 
     #[test]
+    fn output_wrapped_by_the_terminal_is_told_from_output_drawn_anew() {
+        let old = ["╭─ a ────╮", "│ one    │", "╰────────╯", "╭─ b ────╮", "╰────────╯"].map(String::from);
+        let narrow = screen(&["╭─ a ─", "───╮", "│ one", "   │", "╰─────", "───╯", "╭─ b ╮", "╰────╯"]);
+        assert_eq!(narrow.rewrapped_from(&old, 10), Some(6));
+        let ignored = screen(&["╭─ b ─", "───╮", "╰─────", "───╯"]);
+        assert_eq!(ignored.rewrapped_from(&old, 10), None);
+        // And back again: pieces that filled their row are joined.
+        let pieces = ["╭─ a ─", "───╮", "│ one", "   │"].map(String::from);
+        assert_eq!(screen(&["╭─ a ────╮", "│ one    │", "╭─ b ────╮"]).rewrapped_from(&pieces, 6), Some(2));
+    }
+
+    #[test]
     fn style_listing_skips_plain_text_borders_and_gaps() {
         let mut s = screen(&["│ name      size │", "│ a.txt     1 KB │"]);
         reverse(&mut s, 1, 1..17);
@@ -1194,7 +1219,11 @@ mod tests {
             let found = problems(lines);
             assert!(found.iter().any(|p| p.contains(text)), "no {text:?} in {found:?}");
         };
-        has(&["│ list    │", "│         │", "└─────────┘"], "its top is cut off");
+        // Fine if it just scrolled up, wrong if the app has the screen to itself.
+        let mut tall = screen(&["│ list    │", "│         │", "└─────────┘"]);
+        assert_eq!(tall.layout_problems(), Vec::<String>::new());
+        tall.alternate = true;
+        assert!(tall.layout_problems()[0].contains("its top is cut off"));
         has(&["          ", "│ list    │", "│         │", "└─────────┘"], "no top border");
         has(&["┌─────────┐", "│ list    │", "│         │", "           ", "           "], "no bottom border, its sides just stop at row 2");
         has(&["┌───  ────┐", "│ list    │", "└─────────┘"], "gap in the top border at cols 4-5");

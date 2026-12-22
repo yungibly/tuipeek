@@ -73,6 +73,9 @@ apps, with recordings and Windows support, use tui-test itself.
   longer in the middle of its work looks settled, so use `wait` for its result.
 - `replay` repeats real input. Do not use it when the steps have lasting effects,
   such as deleting files.
+- An app that prints into the normal scrollback cannot redraw what it printed, and
+  the terminal wraps those lines anew on a resize. They are recognised by their
+  text and left out of the border checks; `sizes` says which rows that was.
 - Border checks understand line-drawing characters, not `+--+` boxes.
 - An app that copies with an empty clipboard name (`ESC ]52;;`, as tmux does)
   makes the terminal library give up. tuipeek reports it; `replay` recovers.

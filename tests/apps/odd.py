@@ -49,6 +49,14 @@ elif mode == "ponders":  # works for a while in the middle of a repaint
         pass
     at(2, "second half")
     key()
+elif mode == "glitch":  # the box is wrong only while the first key is handled
+    for row, edge in enumerate(["┌──────┐", "│ item │", "└──────┘"]):
+        at(row, edge)
+    key()
+    at(1, "│ item   │")
+    key()
+    at(1, "│ item │  ")
+    key()
 elif mode == "fades":  # clears the screen well before it ends
     at(0, "ready")
     key()
