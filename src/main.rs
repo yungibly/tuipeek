@@ -1,11 +1,13 @@
 //! tuipeek: eyes and hands for coding agents that build terminal apps.
 
 mod busy;
+mod film;
 mod image;
 mod keys;
 mod screen;
 mod server;
 
+use film::Film;
 use serde::{Deserialize, Serialize};
 use server::{Launch, Pace, Picture, Request, Response, Step, Target, View};
 use std::io::{Read, Write};
@@ -29,7 +31,9 @@ WHILE BUILDING
      shows only what looks different.
   3. For every screen you design, `look --png F` and open the image. Text cannot
      show bad colours, or two panes that both look focused.
-  4. Before you call it done: `sizes`, one run with --light, one with
+  4. For everything that moves, `press KEY --film F`: one image with the second
+     after the key, moment by moment.
+  5. Before you call it done: `sizes`, one run with --light, one with
      --colors 16, and press every key the app advertises, including quit.
 
 COMMANDS
@@ -51,6 +55,7 @@ COMMANDS
                       steps: press type paste click drag(A->B) hover scroll wait
                       gone sleep(ms) resize
   look                the whole screen again
+      --now           as it is this moment, without waiting for it to settle
       --png FILE      as an image               [--ruler numbers rows and cols]
       --color         and the style of all text that is not plain
       --rows 3-9      only those rows (works with --color)
@@ -81,12 +86,15 @@ READING THE OUTPUT
   problems            broken or cut off borders, text too faint to read
   terminal not restored on exit   the user's shell would be left broken
 
-OPTIONS
+OPTIONS (before or after the command)
   -n NAME       a second app at the same time. If other agents work on this
                 machine too, export TUIPEEK_SESSION=something-unique
   --quiet MS    how long the screen must rest to count as settled (120)
   --brief       one line and what is wrong, nothing else: for scripts that run
-                many commands
+                many commands (not for look and sizes)
+  --film FILE   one image of 12 moments, 80 ms apart: from the last key or click
+                on, with `run` from the start, with `look` from now on
+                [--frames N] [--every MS] [--ruler]   (not for sizes)
   --            before text that starts with --, as in: type -- --help
 Exit codes: 0 ok, 1 something is wrong in the app or a wait failed, 2 bad usage,
 3 no such session.
@@ -112,6 +120,8 @@ fn main() {
 
 type Fail = (i32, String);
 
+const FILM: [&str; 3] = ["--film", "--frames", "--every"];
+
 fn usage(message: impl Into<String>) -> Fail {
     (2, format!("{} (see `tuipeek help`)", message.into()))
 }
@@ -131,11 +141,15 @@ impl Args {
             "click" => (&["--right", "--double"], &["--nth"]),
             "drag" => (&["--hold"], &[]),
             "wait" => (&["--gone"], &[]),
-            "look" => (&["--color", "--scrollback", "--ruler"], &["--rows", "--png"]),
+            "look" => (&["--now", "--color", "--scrollback"], &["--rows", "--png"]),
             "sizes" => (&["--show", "--ruler"], &["--png"]),
             "stop" => (&["--all"], &[]),
             _ => (&[], &[]),
         };
+        // What goes with every command that does something to the app.
+        let acts = !matches!(command, "look" | "sizes" | "replay" | "list" | "stop");
+        let brief = acts || command == "replay";
+        let films = brief || command == "look";
         // An option in the middle of a text is probably part of the text.
         let is_text = matches!(command, "type" | "paste" | "wait" | "click" | "hover");
         let mut out = Args::default();
@@ -144,10 +158,10 @@ impl Args {
         while let Some(arg) = args.next() {
             if arg == "--" {
                 out.words.extend(args.by_ref());
-            } else if arg == "--full" || arg == "--brief" && !matches!(command, "look" | "sizes" | "replay" | "list" | "stop") || flags.contains(&arg.as_str()) {
+            } else if arg == "--full" || arg == "--brief" && brief || arg == "--ruler" && films || flags.contains(&arg.as_str()) {
                 out.flags.push(arg);
                 after_option = !out.words.is_empty();
-            } else if ["-n", "--quiet", "--timeout"].contains(&arg.as_str()) || values.contains(&arg.as_str()) {
+            } else if ["-n", "--quiet", "--timeout"].contains(&arg.as_str()) || FILM.contains(&arg.as_str()) && films || values.contains(&arg.as_str()) {
                 let value = args.next().ok_or_else(|| usage(format!("{arg} needs a value")))?;
                 out.values.push((arg, value));
                 after_option = !out.words.is_empty();
@@ -198,33 +212,35 @@ fn size(text: &str) -> Result<(u16, u16), Fail> {
 }
 
 fn client(mut args: Vec<String>) -> Result<Response, Fail> {
-    if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
-        return Ok(Response { code: 0, out: HELP.into() });
-    }
-    if matches!(args[0].as_str(), "--version" | "-V") {
+    if args.first().is_some_and(|a| matches!(a.as_str(), "--version" | "-V")) {
         return Ok(Response { code: 0, out: format!("tuipeek {}\n", env!("CARGO_PKG_VERSION")) });
     }
-    // `-n NAME` may come before the command.
-    let mut early_name = None;
-    if args[0] == "-n" {
-        if args.len() < 3 {
-            return Err(usage("-n needs a name and a command"));
-        }
-        args.remove(0);
-        early_name = Some(args.remove(0));
+    let early = early_options(&mut args)?;
+    if args.is_empty() && !early.is_empty() {
+        return Err(usage(format!("{} needs a command after it", early.join(" "))));
+    }
+    if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
+        return Ok(Response { code: 0, out: HELP.into() });
     }
     let command = args.remove(0);
     if args.first().is_some_and(|a| a == "--help" || a == "-h") {
         return Ok(Response { code: 0, out: HELP.into() });
     }
+    args.splice(0..0, early);
     if command == "run" {
-        return run(args, early_name);
+        return run(args);
     }
     let mut args = Args::sort(&command, args)?;
-    let named = args.value("-n").map(String::from).or(early_name);
+    let named = args.value("-n").map(String::from);
     let request = match command.as_str() {
         "list" | "stop" => None,
-        _ => Some(parse(&command, &mut args)?),
+        _ => {
+            let request = parse(&command, &mut args)?;
+            Some(match film(&args)? {
+                Some(film) => Request::Film { film, during: (command != "look").then(|| Box::new(request)) },
+                None => request,
+            })
+        }
     };
     if command == "stop" && args.words.len() == 1 && named.is_none() && !args.flag("--all") {
         return send(&args.words[0], &Request::Stop);
@@ -248,28 +264,72 @@ fn client(mut args: Vec<String>) -> Result<Response, Fail> {
     Ok(Response { code: 0, out: if out.is_empty() { "nothing is running\n".into() } else { out } })
 }
 
+/// Options that any command takes may come before it. Takes them off.
+fn early_options(args: &mut Vec<String>) -> Result<Vec<String>, Fail> {
+    let mut count = 0;
+    while let Some(option) = args.get(count).filter(|a| a.starts_with('-') && !matches!(a.as_str(), "-h" | "--help")) {
+        count += match option.as_str() {
+            "--brief" | "--full" | "--ruler" => 1,
+            option if FILM.contains(&option) || ["-n", "--quiet", "--timeout"].contains(&option) => 2,
+            _ => return Err(usage(format!("{option} goes after the command it is for"))),
+        };
+        if count > args.len() {
+            return Err(usage(format!("{} needs a value", args[count - 2])));
+        }
+    }
+    Ok(args.drain(..count).collect())
+}
+
+fn quiet(args: &Args, normal: u64) -> Result<u64, Fail> {
+    args.value("--quiet").map_or(Ok(normal), |v| number(v.trim_end_matches("ms"), "--quiet"))
+}
+
+fn view(args: &Args, normal: View) -> Result<View, Fail> {
+    match (args.flag("--full"), args.flag("--brief")) {
+        (true, true) => Err(usage("--full and --brief do not go together")),
+        (true, false) => Ok(View::Full),
+        (false, true) => Ok(View::Brief),
+        (false, false) => Ok(normal),
+    }
+}
+
+/// The image that `option` asks for.
+fn picture(args: &Args, option: &str) -> Option<Picture> {
+    args.value(option).map(|path| Picture {
+        path: std::path::absolute(path).map_or(path.to_string(), |p| p.display().to_string()),
+        ruler: args.flag("--ruler"),
+    })
+}
+
+fn film(args: &Args) -> Result<Option<Film>, Fail> {
+    let Some(picture) = picture(args, "--film") else {
+        return match FILM.iter().find(|option| args.value(option).is_some()) {
+            Some(option) => Err(usage(format!("{option} goes with --film FILE"))),
+            None => Ok(None),
+        };
+    };
+    let frames = args.value("--frames").map_or(Ok(12), |v| number(v, "--frames"))?;
+    let every_ms = args.value("--every").map_or(Ok(80), |v| number(v.trim_end_matches("ms"), "--every"))?;
+    if !(2..=60).contains(&frames) || !(10..=10_000).contains(&every_ms) {
+        return Err(usage("a film has 2 to 60 --frames, one --every 10 to 10000 ms"));
+    }
+    Ok(Some(Film { picture, frames, every_ms }))
+}
+
 /// Uses up the words it understands; the caller refuses any that are left.
 fn parse(command: &str, args: &mut Args) -> Result<Request, Fail> {
     let wait = Pace {
-        quiet_ms: args.value("--quiet").map_or(Ok(120), |v| number(v.trim_end_matches("ms"), "--quiet"))?,
+        quiet_ms: quiet(args, 120)?,
         timeout_ms: match args.value("--timeout").map(|v| number::<f64>(v.trim_end_matches('s'), "--timeout")).transpose()? {
             None => 10_000,
             Some(s) if (0.0..=86_400.0).contains(&s) => (s * 1000.0) as u64,
             Some(s) => return Err(usage(format!("--timeout {s} is not a sensible number of seconds"))),
         },
     };
-    let view = match (args.flag("--full"), args.flag("--brief")) {
-        (true, true) => return Err(usage("--full and --brief do not go together")),
-        (true, false) => View::Full,
-        (false, true) => View::Brief,
-        (false, false) => View::Changes,
-    };
-    let picture = args.value("--png").map(|path| Picture {
-        path: std::path::absolute(path).map_or(path.to_string(), |p| p.display().to_string()),
-        ruler: args.flag("--ruler"),
-    });
-    if picture.is_none() && args.flag("--ruler") {
-        return Err(usage("--ruler goes with --png FILE"));
+    let view = view(args, View::Changes)?;
+    let image = picture(args, "--png");
+    if args.flag("--ruler") && image.is_none() && args.value("--film").is_none() {
+        return Err(usage("--ruler goes with an image: --png FILE or --film FILE"));
     }
     let step = match command {
         "press" if args.words.is_empty() => return Err(usage("press what?")),
@@ -309,11 +369,17 @@ fn parse(command: &str, args: &mut Args) -> Result<Request, Fail> {
                 let (a, b) = v.split_once('-').unwrap_or((v, v));
                 Ok::<_, Fail>((number(a, "--rows")?, number(b, "--rows")?))
             });
+            let (color, scrollback) = (args.flag("--color"), args.flag("--scrollback"));
+            if args.value("--film").is_some() && (color || scrollback || rows.is_some() || image.is_some()) {
+                return Err(usage("look --film shows the film and nothing else; look again for the rest"));
+            }
             return Ok(Request::Look {
-                color: args.flag("--color"),
-                scrollback: args.flag("--scrollback"),
+                now: args.flag("--now"),
+                color,
+                scrollback,
                 rows: rows.transpose()?,
-                image: picture,
+                image,
+                quiet_ms: quiet(args, 60)?,
             });
         }
         "sizes" => {
@@ -321,9 +387,9 @@ fn parse(command: &str, args: &mut Args) -> Result<Request, Fail> {
             if sizes.is_empty() {
                 sizes = vec![(40, 12), (60, 18), (80, 24), (120, 40), (200, 60)];
             }
-            return Ok(Request::Sizes { sizes, show: args.flag("--show"), image: picture });
+            return Ok(Request::Sizes { sizes, show: args.flag("--show"), image, quiet_ms: wait.quiet_ms });
         }
-        "replay" => return Ok(Request::Replay { wait }),
+        "replay" => return Ok(Request::Replay { wait, view }),
         other => return Err(usage(format!("unknown command {other:?}"))),
     };
     Ok(Request::Do { steps: vec![step], wait, view })
@@ -436,25 +502,31 @@ fn paths(name: &str) -> Result<(PathBuf, PathBuf), Fail> {
     Ok((dir.join(format!("{name}.sock")), dir.join(format!("{name}.json"))))
 }
 
-fn run(mut args: Vec<String>, early_name: Option<String>) -> Result<Response, Fail> {
+fn run(mut args: Vec<String>) -> Result<Response, Fail> {
     // Options end where the app's command line begins.
     let mut own = Args::default();
     while let Some(first) = args.first().filter(|a| a.starts_with('-')).cloned() {
         args.remove(0);
         match first.as_str() {
             "--" => break,
-            "--light" => own.flags.push(first),
-            "--size" | "--cwd" | "--env" | "--colors" | "-n" if args.is_empty() => {
-                return Err(usage(format!("{first} needs a value")));
+            "--light" | "--brief" | "--full" | "--ruler" => own.flags.push(first),
+            option if FILM.contains(&option) || ["--size", "--cwd", "--env", "--colors", "-n", "--quiet"].contains(&option) => {
+                if args.is_empty() {
+                    return Err(usage(format!("{first} needs a value")));
+                }
+                own.values.push((first, args.remove(0)));
             }
-            "--size" | "--cwd" | "--env" | "--colors" | "-n" => own.values.push((first, args.remove(0))),
             _ => return Err(usage(format!("unknown option {first:?} for run"))),
         }
     }
     if args.is_empty() {
         return Err(usage("run what?"));
     }
-    let name = session_name(own.value("-n").map(String::from).or(early_name));
+    let name = session_name(own.value("-n").map(String::from));
+    let (quiet_ms, view, film) = (quiet(&own, 200)?, view(&own, View::Full)?, film(&own)?);
+    if own.flag("--ruler") && film.is_none() {
+        return Err(usage("--ruler goes with --film FILE"));
+    }
     let (cols, rows) = own.value("--size").map_or(Ok((100, 30)), size)?;
     let here = std::env::current_dir().map_err(|e| (1, e.to_string()))?;
     let cwd = here.join(own.value("--cwd").unwrap_or_default());
@@ -524,7 +596,8 @@ fn run(mut args: Vec<String>, early_name: Option<String>) -> Result<Response, Fa
     let info = Info { argv: args.clone(), cwd: cwd.display().to_string() };
     let _ = std::fs::write(&info_path, serde_json::to_string(&info).unwrap_or_default());
     let light = own.flag("--light");
-    let started = send(&name, &Request::Start(Launch { argv: args, cwd: info.cwd, env, cols, rows, light, colors }))?;
+    let launch = Launch { argv: args, cwd: info.cwd, env, cols, rows, light, colors, quiet_ms };
+    let started = send(&name, &Request::Start { launch, view, film })?;
     Ok(Response { out: before + &started.out, ..started })
 }
 

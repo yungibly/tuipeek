@@ -374,3 +374,90 @@ fn several_steps_report_what_was_wrong_on_the_way() {
     let out = t.expect(&["do", "press:a", "press:b", "--brief"], 0, &["problem on the way, after press a: box at row 0", "too far right"]);
     assert!(!out.contains("problems:"), "{out}");
 }
+
+const MOTION: [&str; 5] = ["run", "--size", "60x12", "python3", "tests/apps/motion.py"];
+
+/// A picture that is not there yet, and is gone after the test.
+struct Sheet(std::path::PathBuf);
+
+impl Sheet {
+    fn new(name: &str) -> Self {
+        Sheet(std::env::temp_dir().join(format!("tp-{name}-{}.png", std::process::id())))
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+
+    #[track_caller]
+    fn pixels(&self) -> usize {
+        let png = png::Decoder::new(std::fs::File::open(&self.0).expect("a picture")).read_info().unwrap();
+        png.info().width as usize * png.info().height as usize
+    }
+}
+
+impl Drop for Sheet {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn general_options_go_with_run_and_before_any_command() {
+    let t = Tool::new("general");
+    let started = |out: String| assert_eq!(out.lines().filter(|l| !l.starts_with("(stopped")).count(), 1, "{out}");
+    started(t.expect(&["run", "--brief", "--quiet", "50", "--size", "60x12", "python3", "tests/apps/menu.py"], 0, &["60x12"]));
+    started(t.expect(&[&["--brief", "--quiet", "50ms"][..], &MENU].concat(), 0, &["60x12"]));
+    let out = t.expect(&["--brief", "press", "Down"], 0, &["changed rows 2-3"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    t.expect(&["replay", "--brief"], 0, &["identical"]);
+    t.expect(&["--size", "60x12", "run", "sh"], 2, &["--size goes after the command"]);
+    t.expect(&["--brief"], 2, &["needs a command after it"]);
+    t.expect(&["--brief", "-n"], 2, &["-n needs a value"]);
+    t.expect(&["-n", "nobody", "--brief", "press", "Down"], 3, &["no session \"nobody\""]);
+}
+
+#[test]
+fn a_look_can_be_had_while_everything_moves() {
+    let t = Tool::new("now");
+    let sheet = Sheet::new("now");
+    t.call(&MOTION);
+    t.expect(&["press", "w", "--brief"], 0, &["STILL CHANGING on rows 0-11"]);
+    let start = Instant::now();
+    t.expect(&["look", "--now"], 0, &["60x12\n", "░▒▓█"]);
+    t.expect(&["look", "--now", "--png", sheet.path()], 0, &["saved "]);
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_film_shows_the_motion_that_a_key_sets_off() {
+    let t = Tool::new("film");
+    let (film, still) = (Sheet::new("film"), Sheet::new("still"));
+    let long = ["--frames", "20", "--every", "80ms"];
+    t.expect(&[&["run", "--film", film.path()], &long[..], &MOTION[1..]].concat(), 0, &["Motion", "film of the start (20 moments, 0-", "still from"]);
+    t.expect(&["press", "z", "--film", still.path(), "--frames", "3"], 0, &["film of `press z` (3 moments", "nothing moved"]);
+    // The key before it has had its time, and the wait after it is part of it.
+    let steps = ["do", "press:z", "press:s", "wait:slide", "--film", film.path()];
+    t.expect(&[&steps[..], &long].concat(), 0, &["film of `press s` (20 moments", "changes on row 2, still from"]);
+    assert!(film.pixels() > still.pixels() * 3);
+    t.expect(&["replay", "--film", film.path()], 0, &["identical", "film of `press s` (12 moments", "changes on row 2"]);
+    t.expect(&["press", "w", "--brief", "--film", film.path(), "--ruler"], 0, &["still moving at the end"]);
+    let out = t.expect(&["look", "--film", film.path(), "--frames", "4"], 0, &["film (4 moments", "still moving at the end"]);
+    assert_eq!(out.lines().count(), 2, "{out}");
+    t.expect(&["do", "press:s", "press:q", "--film", film.path()], 0, &["exited with code 0", "film of `press q`", "the app had exited by"]);
+    t.expect(&["look", "--film", film.path()], 0, &["left behind"]);
+}
+
+#[test]
+fn no_film_without_the_key_it_is_about() {
+    let t = Tool::new("missed");
+    let sheet = Sheet::new("nofilm");
+    t.call(&MENU);
+    t.expect(&["do", "click:Nope", "press:Down", "--film", sheet.path()], 1, &["FAILED step 1 of 2", "no film was made"]);
+    t.expect(&["click", "Nope", "--film", sheet.path()], 1, &["no film was made"]);
+    assert!(!sheet.0.exists());
+    assert!(!t.expect(&["press", "Down"], 0, &["changed rows"]).contains("film"));
+    t.expect(&["press", "Down", "--every", "20"], 2, &["--every goes with --film"]);
+    t.expect(&["press", "Down", "--film", "x.png", "--frames", "1"], 2, &["2 to 60"]);
+    t.expect(&["look", "--film", "x.png", "--color"], 2, &["nothing else"]);
+}

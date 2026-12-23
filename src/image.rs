@@ -73,7 +73,7 @@ pub fn render(shots: &[Shot], options: &Options) -> Result<Image, String> {
     }
     if options.scale >= 1.0 && layout.seen_cell() < SMALLEST as f32 {
         notes.push(if shots.len() > 1 {
-            "the text is too small to read here: show fewer or smaller sizes at once".into()
+            "the text is too small to read here: show fewer or smaller screens at once".into()
         } else {
             "the text is too small to read here: this screen is very large, so judge its details at a smaller size".into()
         });
