@@ -16,6 +16,10 @@ pub struct Film {
     pub every_ms: u64,
 }
 
+/// A screen that has not changed for this long has come to rest, as everywhere
+/// else in tuipeek. Two equal frames alone say little: an app can be slow.
+const REST_MS: u128 = 120;
+
 /// As long as it looked the same, it is one moment.
 struct Moment {
     screen: Screen,
@@ -56,17 +60,19 @@ fn shoot(
     look: impl Fn() -> Result<Screen, String>,
     stopped: Receiver<()>,
 ) -> Vec<Moment> {
-    for n in 1..frames {
+    let mut taken = start;
+    for _ in 1..frames {
         if moments.last().is_some_and(|m| m.screen.exited.is_some()) {
             break;
         }
-        let pause = (start + every * n).saturating_duration_since(Instant::now());
+        // From the last frame on: a late one must not make the next come too soon.
+        let pause = (taken + every).saturating_duration_since(Instant::now());
         if stopped.recv_timeout(pause) != Err(RecvTimeoutError::Timeout) {
             break;
         }
-        let at = start.elapsed().as_millis();
+        taken = Instant::now();
         if let Ok(screen) = look() {
-            add(&mut moments, at, screen);
+            add(&mut moments, (taken - start).as_millis(), screen);
         }
     }
     moments
@@ -119,7 +125,7 @@ fn story(moments: &[Moment]) -> String {
         .windows(2)
         .flat_map(|m| m[1].screen.changed_rows(&m[0].screen).unwrap_or_else(|| (0..m[1].screen.rows).collect()))
         .collect();
-    let end = if last.frames > 1 { format!("still from {} ms on", last.from) } else { "still moving at the end".into() };
+    let end = if last.to - last.from >= REST_MS { format!("still from {} ms on", last.from) } else { "still moving at the end".into() };
     if moved.is_empty() {
         return length + "only the cursor moved";
     }
@@ -133,7 +139,11 @@ mod tests {
 
     /// Films an app that shows these letters, one per frame, or has exited at `!`.
     fn film(letters: &'static str) -> Vec<Moment> {
-        let film = Film { picture: Picture { path: String::new(), ruler: false }, frames: letters.len() as u32, every_ms: 10 };
+        film_every(10, letters)
+    }
+
+    fn film_every(every_ms: u64, letters: &'static str) -> Vec<Moment> {
+        let film = Film { picture: Picture { path: String::new(), ruler: false }, frames: letters.len() as u32, every_ms };
         let next = std::sync::Mutex::new(letters.chars());
         let look = move || match next.lock().unwrap().next() {
             Some(c) => Ok(Screen {
@@ -158,7 +168,8 @@ mod tests {
 
     #[test]
     fn the_story_says_how_it_ended() {
-        assert!(story(&film("abcc")).contains("changes on row 0, still from "));
+        assert!(story(&film_every(61, "abccc")).contains("changes on row 0, still from "));
+        assert!(story(&film("abccc")).contains("still moving at the end"), "20 ms are not a rest");
         assert!(story(&film("abcd")).contains("still moving at the end"));
         assert!(story(&film("aaaa")).contains("(4 moments, 0-") && story(&film("aaaa")).ends_with("nothing moved"));
         assert!(story(&film("ab!xxx")).contains("(3 moments") && story(&film("ab!xxx")).ends_with("(code 3)"));
