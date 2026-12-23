@@ -2,6 +2,7 @@
 //! what the agent last saw, and answers one request at a time.
 
 use crate::busy;
+use crate::film::{Film, Rolling};
 use crate::image::{self, Shot};
 use crate::keys;
 use crate::screen::{clip, ranges, words, Cell, Found, Mouse, Palette, Region, Restyle, Rgb, Screen, Style};
@@ -16,13 +17,18 @@ use std::time::{Duration, Instant};
 use tui_test::logger::Logger;
 use tui_test::{Engine, KeyAction, Operation, OperationResult};
 
+/// Strict: a newer client may ask for something this version does not know.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Request {
-    Start(Launch),
+    Start { launch: Launch, view: View, film: Option<Film> },
     Do { steps: Vec<Step>, wait: Pace, view: View },
-    Look { color: bool, scrollback: bool, rows: Option<(usize, usize)>, image: Option<Picture> },
-    Sizes { sizes: Vec<(u16, u16)>, show: bool, image: Option<Picture> },
-    Replay { wait: Pace },
+    /// `now` is without waiting for the app to settle.
+    Look { now: bool, color: bool, scrollback: bool, rows: Option<(usize, usize)>, image: Option<Picture>, quiet_ms: u64 },
+    Sizes { sizes: Vec<(u16, u16)>, show: bool, image: Option<Picture>, quiet_ms: u64 },
+    Replay { wait: Pace, view: View },
+    /// Film the app while carrying out another request, or as it is.
+    Film { film: Film, during: Option<Box<Request>> },
     Status,
     Stop,
 }
@@ -34,7 +40,7 @@ pub struct Picture {
 }
 
 impl Picture {
-    fn save(&self, screens: &[(String, Screen)]) -> Result<String, String> {
+    pub fn save(&self, screens: &[(String, Screen)]) -> Result<String, String> {
         let shots: Vec<Shot> = screens.iter().map(|(label, screen)| Shot { label: Some(label.clone()), screen }).collect();
         let options = image::Options { ruler: self.ruler, ..Default::default() };
         let image = image::render(&shots, &options)?;
@@ -58,6 +64,8 @@ pub struct Launch {
     pub light: bool,
     /// Pretend to have only this many colours; 0 is none, absent is all.
     pub colors: Option<u16>,
+    /// How long the first screen must rest to count as settled.
+    pub quiet_ms: u64,
 }
 
 /// How much an answer shows.
@@ -100,6 +108,11 @@ pub enum Step {
 }
 
 impl Step {
+    /// Something the user does, as opposed to waiting and window sizes.
+    fn is_input(&self) -> bool {
+        !matches!(self, Step::Wait { .. } | Step::Sleep(_) | Step::Resize(..))
+    }
+
     pub fn describe(&self) -> String {
         let target = |t: &Target| match t {
             Target::Text { text, .. } => format!("\"{text}\""),
@@ -210,6 +223,8 @@ const BREATH: Duration = Duration::from_millis(30);
 const BUSY: Duration = Duration::from_millis(400);
 /// How long a screen that just went blank may stay so before we believe it.
 const BLANK: Duration = Duration::from_millis(1000);
+/// Two looks this far apart that agree are not at a half drawn screen.
+const BLINK: Duration = Duration::from_millis(3);
 const LONGEST_SETTLE: Duration = Duration::from_millis(3000);
 const FIRST_PAINT: Duration = Duration::from_millis(8000);
 const UNUSED_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
@@ -249,6 +264,9 @@ struct Server {
     quiet: bool,
     /// Remarks for the current answer.
     notes: Vec<String>,
+    /// A film that was asked for, until it is time for it; then the one being made.
+    film: Option<Film>,
+    rolling: Option<Rolling>,
 }
 
 #[derive(Clone)]
@@ -368,8 +386,8 @@ impl Shared {
             return;
         }
         let response = match (request, slot.as_mut()) {
-            (Request::Start(_), Some(_)) => Response::fail("an app is already running here\n".into()),
-            (Request::Start(launch), None) => match Server::start(&self.name, self.engine.clone(), launch) {
+            (Request::Start { .. }, Some(_)) => Response::fail("an app is already running here\n".into()),
+            (Request::Start { launch, view, film }, None) => match Server::start(&self.name, self.engine.clone(), launch, view, film) {
                 Ok((server, response)) => {
                     *slot = Some(server);
                     response
@@ -420,7 +438,8 @@ fn reply(mut stream: &UnixStream, response: &Response) -> std::io::Result<()> {
 }
 
 impl Server {
-    fn start(name: &str, engine: Arc<Engine>, launch: Launch) -> Result<(Server, Response), String> {
+    fn start(name: &str, engine: Arc<Engine>, launch: Launch, view: View, film: Option<Film>) -> Result<(Server, Response), String> {
+        let filmed = film.is_some();
         let mut server = Server {
             name: name.into(),
             engine,
@@ -436,13 +455,19 @@ impl Server {
             input: None,
             quiet: false,
             notes: Vec::new(),
+            film,
+            rolling: None,
         };
         server.spawn()?;
+        server.roll(" of the start");
         let settled = server.first_paint()?;
         server.landed = (settled.screen.clone(), Instant::now());
-        let out = server.report(&settled, View::Full, &[]);
-        let code = crashed(&settled.screen);
-        Ok((server, Response { code, out }))
+        let out = server.report(&settled, view, &[]);
+        let mut response = Response { code: crashed(&settled.screen), out };
+        if filmed {
+            server.develop(&mut response);
+        }
+        Ok((server, response))
     }
 
     fn spawn(&mut self) -> Result<(), String> {
@@ -475,7 +500,7 @@ impl Server {
                 backend: tui_test::Backend::Alacritty,
                 program,
                 args: self.launch.argv[1..].to_vec(),
-                profile: profile(&self.palette_base()),
+                profile: profile(&Self::palette_base(self.launch.light)),
                 cols: self.size.0,
                 rows: self.size.1,
                 cwd: Some(self.launch.cwd.clone()),
@@ -501,16 +526,34 @@ impl Server {
         if let Some(why) = &self.down {
             return Err(format!("the app is not running: {why}\nFix that, then `tuipeek replay`."));
         }
+        Self::read(&self.engine, self.launch.light)
+    }
+
+    /// The screen at this very moment, but not one that is only half drawn.
+    fn glimpse(engine: &Engine, light: bool) -> Result<Screen, String> {
+        let mut last = Self::read(engine, light)?;
+        for _ in 0..5 {
+            std::thread::sleep(BLINK);
+            let screen = Self::read(engine, light)?;
+            if screen.same_as(&last) {
+                break;
+            }
+            last = screen;
+        }
+        Ok(last)
+    }
+
+    fn read(engine: &Engine, light: bool) -> Result<Screen, String> {
         let broken = |e: String| {
             format!("lost sight of the app, the terminal emulator stopped: {e}\n`tuipeek replay` starts it again.")
         };
-        let state = match self.engine.execute(Operation::State) {
+        let state = match engine.execute(Operation::State) {
             Ok(OperationResult::State(state)) => state,
             Ok(_) => return Err(broken("unexpected answer".into())),
             Err(e) => return Err(broken(e.to_string())),
         };
         let (cols, rows) = (state.cols, state.rows);
-        let cells = match self.engine.execute(Operation::Cells { x: 0, y: 0, w: cols, h: rows }) {
+        let cells = match engine.execute(Operation::Cells { x: 0, y: 0, w: cols, h: rows }) {
             Ok(OperationResult::Cells(cells)) => cells,
             Ok(_) => return Err(broken("unexpected answer".into())),
             Err(e) => return Err(broken(e.to_string())),
@@ -553,7 +596,7 @@ impl Server {
         if mode("focus_events") {
             left_on.push("focus reporting still on".into());
         }
-        if state.exited.is_some() && self.engine.frame().is_some_and(|f| !f.keyboard_mode.is_empty()) {
+        if state.exited.is_some() && engine.frame().is_some_and(|f| !f.keyboard_mode.is_empty()) {
             left_on.push("kitty keyboard mode still on".into());
         }
         if state.exited.is_some() && tty_is_raw() {
@@ -576,20 +619,20 @@ impl Server {
             paste: mode("bracketed_paste"),
             alternate: mode("alternate_screen"),
             left_on,
-            palette: self.palette(&state.colors),
+            palette: Self::palette(&state.colors, light),
         })
     }
 
-    fn palette_base(&self) -> Palette {
-        if self.launch.light { Palette::light() } else { Palette::default() }
+    fn palette_base(light: bool) -> Palette {
+        if light { Palette::light() } else { Palette::default() }
     }
 
-    fn palette(&self, colors: &tui_test::TerminalColors) -> Palette {
+    fn palette(colors: &tui_test::TerminalColors, light: bool) -> Palette {
         let read = |hex: &str| -> Option<Rgb> {
             let n = u32::from_str_radix(hex.strip_prefix('#')?, 16).ok()?;
             Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
         };
-        let base = self.palette_base();
+        let base = Self::palette_base(light);
         Palette {
             fg: read(&colors.foreground).unwrap_or(base.fg),
             bg: read(&colors.background).unwrap_or(base.bg),
@@ -664,8 +707,9 @@ impl Server {
     fn first_paint(&self) -> Result<Settled, String> {
         let start = Instant::now();
         let blank = self.capture()?;
+        let quiet = Duration::from_millis(self.launch.quiet_ms);
         loop {
-            let settled = self.settle(&blank, Duration::from_millis(300), Duration::from_millis(200))?;
+            let settled = self.settle(&blank, Duration::from_millis(300), quiet)?;
             if !settled.screen.is_blank() || settled.screen.exited.is_some() || start.elapsed() > FIRST_PAINT {
                 return Ok(Settled { took: start.elapsed(), ..settled });
             }
@@ -680,10 +724,57 @@ impl Server {
     fn try_handle(&mut self, request: Request) -> Result<Response, String> {
         match request {
             Request::Do { steps, wait, view } => self.act(steps, wait, view),
-            Request::Look { color, scrollback, rows, image } => self.look(color, scrollback, rows, image),
-            Request::Sizes { sizes, show, image } => self.sizes(&sizes, show, image),
-            Request::Replay { wait } => self.replay(wait),
-            Request::Start(_) | Request::Status | Request::Stop => unreachable!("handled by answer"),
+            Request::Look { now, color, scrollback, rows, image, quiet_ms } => {
+                let settled = if now {
+                    self.capture()?;
+                    let screen = Self::glimpse(&self.engine, self.launch.light)?;
+                    Settled { screen, changed: false, took: Duration::ZERO, moving: Vec::new(), history: 0 }
+                } else {
+                    self.settle(&self.seen, Duration::ZERO, Duration::from_millis(quiet_ms))?
+                };
+                self.look(settled, color, scrollback, rows, image)
+            }
+            Request::Sizes { sizes, show, image, quiet_ms } => self.sizes(&sizes, show, image, Duration::from_millis(quiet_ms)),
+            Request::Replay { wait, view } => self.replay(wait, view),
+            Request::Film { film, during } => {
+                if during.is_none() {
+                    self.capture()?;
+                }
+                self.film = Some(film);
+                let mut response = match during {
+                    Some(request) => self.handle(*request),
+                    None => {
+                        self.roll("");
+                        Response::ok(String::new())
+                    }
+                };
+                self.develop(&mut response);
+                Ok(response)
+            }
+            Request::Start { .. } | Request::Status | Request::Stop => unreachable!("handled by answer"),
+        }
+    }
+
+    /// Start the film, if one was asked for: what it is about comes next.
+    fn roll(&mut self, subject: &str) {
+        if let Some(film) = self.film.take() {
+            let (engine, light) = (self.engine.clone(), self.launch.light);
+            self.rolling = Some(film.roll(subject, move || Self::glimpse(&engine, light)));
+        }
+    }
+
+    fn develop(&mut self, response: &mut Response) {
+        self.film = None;
+        let film = match self.rolling.take() {
+            Some(rolling) => rolling.finish(|| self.client.as_ref().is_some_and(hung_up)),
+            None => Err("no film was made".into()),
+        };
+        match film {
+            Ok(film) => response.out.push_str(&film),
+            Err(why) => {
+                response.code = response.code.max(1);
+                response.out.push_str(&format!("{why}\n"));
+            }
         }
     }
 
@@ -702,6 +793,7 @@ impl Server {
         let mut ignored: Vec<String> = Vec::new();
         let mut unanswered = false;
         let count = steps.len();
+        let cue = steps.iter().rposition(Step::is_input).unwrap_or(0);
         let known = if count > 1 { self.problems(&self.seen) } else { Vec::new() };
         let mut passing: Vec<(String, String)> = Vec::new();
         for (i, step) in steps.into_iter().enumerate() {
@@ -725,7 +817,7 @@ impl Server {
                 }
             }
             let waiting = matches!(step, Step::Wait { .. });
-            let input = !matches!(step, Step::Wait { .. } | Step::Sleep(_) | Step::Resize(..));
+            let input = step.is_input();
             if unanswered && !before.same_as(&self.landed.0) {
                 ignored.pop(); // It did react, only later.
                 unanswered = false;
@@ -733,6 +825,9 @@ impl Server {
             let moved_on = (!before.reads_like(&self.landed.0)).then(|| (before.clone(), self.landed.1.elapsed()));
             if input {
                 self.input = Some((step.describe(), before.clone()));
+            }
+            if i == cue {
+                self.roll(&format!(" of `{}`", step.describe()));
             }
             let began = Instant::now();
             match self.perform(&step, &before, pace) {
@@ -763,6 +858,9 @@ impl Server {
                     settled = Some(now);
                 }
                 Err(why) => {
+                    if input {
+                        self.rolling = None; // Of what?
+                    }
                     let place = if count > 1 { format!("step {} of {count}, ", i + 1) } else { String::new() };
                     let now = self.settle(&before, Duration::ZERO, quiet)?;
                     let view = self.report(&now, view, &[]);
@@ -1001,8 +1099,7 @@ impl Server {
         }
     }
 
-    fn look(&mut self, color: bool, scrollback: bool, rows: Option<(usize, usize)>, image: Option<Picture>) -> Result<Response, String> {
-        let settled = self.settle(&self.seen, Duration::ZERO, Duration::from_millis(60))?;
+    fn look(&mut self, settled: Settled, color: bool, scrollback: bool, rows: Option<(usize, usize)>, image: Option<Picture>) -> Result<Response, String> {
         if let Some(picture) = image {
             let mut out = String::new();
             if let Some(code) = settled.screen.exited {
@@ -1064,9 +1161,8 @@ impl Server {
         Ok(out)
     }
 
-    fn sizes(&mut self, sizes: &[(u16, u16)], show: bool, image: Option<Picture>) -> Result<Response, String> {
+    fn sizes(&mut self, sizes: &[(u16, u16)], show: bool, image: Option<Picture>, quiet: Duration) -> Result<Response, String> {
         let original = self.size;
-        let quiet = Duration::from_millis(120);
         let before = self.settle(&self.seen, Duration::ZERO, quiet)?;
         if before.screen.exited.is_some() {
             return Err("the app has exited; start it again with `tuipeek replay`".into());
@@ -1245,6 +1341,10 @@ impl Server {
         let quiet = Duration::from_millis(pace.quiet_ms);
         self.size = size;
         self.spawn()?;
+        let cue = self.history.iter().rposition(|past| past.step.is_input());
+        if cue.is_none() {
+            self.roll(" of the start");
+        }
         let mut settled = self.first_paint()?;
         let mut notes = Vec::new();
         let mut patience = Duration::from_millis(pace.timeout_ms);
@@ -1260,6 +1360,9 @@ impl Server {
             if !matches!(step, Step::Wait { .. }) {
                 self.input = Some((step.describe(), now.clone()));
             }
+            if cue == Some(i) {
+                self.roll(&format!(" of `{}`", step.describe()));
+            }
             let timeout_ms = (took.as_millis() as u64 * 3).max(pace.timeout_ms);
             match self.perform(&step, &now, Pace { timeout_ms, ..pace }) {
                 Ok(Some(s)) => settled = s,
@@ -1268,7 +1371,10 @@ impl Server {
                     notes.push(format!("{label}: {why}"));
                     settled = self.settle(&now, Duration::ZERO, quiet)?;
                 }
-                Err(why) => return Err(format!("{label} no longer works: {why}")),
+                Err(why) => {
+                    self.rolling = None;
+                    return Err(format!("{label} no longer works: {why}"));
+                }
             }
         }
         // What was seen last may also have come up by itself.
@@ -1305,7 +1411,7 @@ impl Server {
 
     /// Restart the app (it was probably just rebuilt) and walk back to the
     /// same place, then show only what looks different.
-    fn replay(&mut self, pace: Pace) -> Result<Response, String> {
+    fn replay(&mut self, pace: Pace, view: View) -> Result<Response, String> {
         let before = self.seen.clone();
         let steps = self.history.len();
         let (mut settled, notes) = match self.restart((self.launch.cols, self.launch.rows), pace) {
@@ -1337,7 +1443,7 @@ impl Server {
         }
         settled.changed = true;
         let code = crashed(&settled.screen);
-        let view = self.report(&settled, View::Changes, &[]);
+        let view = self.report(&settled, view, &[]);
         Ok(Response { code, out: head + &view })
     }
 

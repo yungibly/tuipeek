@@ -27,6 +27,9 @@ tell which item is selected.
 - **`sizes`** tries several terminal sizes and reports crashes, borders out of
   line and boxes cut off.
 - **Images** of one screen, or of every size on one sheet, with an optional ruler.
+- **Films.** `press s --film sheet.png` puts the second after the key on one sheet,
+  moment by moment, and says what moved and when it came to rest. Animations are
+  over before a second command could look.
 - **Refuses typos.** `press Dwn` is an error, not three letters typed into the app.
 - **Acts like a person.** Keys arrive one by one, clicks take a moment, drags
   travel. Apps that only work with a robot's input are caught.
