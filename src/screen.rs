@@ -2,6 +2,7 @@
 //! (highlights, style changes) and the things that are easy to miss (what
 //! changed, borders that do not line up).
 
+use crate::kitty::Placement;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tui_test::CellColor;
 
@@ -133,6 +134,8 @@ pub struct Screen {
     /// Terminal features still switched on, in words, for after the app exits.
     pub left_on: Vec<String>,
     pub palette: Palette,
+    /// Active Kitty Graphics Protocol placements visible on this screen, in paint order.
+    pub placements: Vec<Placement>,
 }
 
 pub type Rgb = [u8; 3];
@@ -247,7 +250,7 @@ impl Screen {
     }
 
     pub fn is_blank(&self) -> bool {
-        self.cells.iter().all(|c| c.ch.trim().is_empty())
+        self.cells.iter().all(|c| c.ch.trim().is_empty()) && self.placements.is_empty()
     }
 
     /// How many rows at the top are earlier output that the terminal wrapped
@@ -265,6 +268,7 @@ impl Screen {
             && self.rows == other.rows
             && self.exited == other.exited
             && self.cells == other.cells
+            && self.placements == other.placements
             && match (self.cursor, other.cursor) {
                 (Some(a), Some(b)) => a == b,
                 // Apps hide the cursor while they draw; that is not a change.
@@ -288,12 +292,42 @@ impl Screen {
         })
     }
 
-    /// Rows whose text or style differs. `None` when the sizes differ.
+    /// Rows whose text, style, or Kitty image placements differ. `None` when the sizes differ.
     pub fn changed_rows(&self, before: &Screen) -> Option<Vec<usize>> {
         if self.cols != before.cols || self.rows != before.rows {
             return None;
         }
-        Some((0..self.rows).filter(|&r| self.row(r) != before.row(r)).collect())
+        let images_differ = self.placements != before.placements;
+        Some(
+            (0..self.rows)
+                .filter(|&r| {
+                    if self.row(r) != before.row(r) {
+                        return true;
+                    }
+                    if !images_differ {
+                        return false;
+                    }
+                    let now_row: Vec<&Placement> = self.placements.iter().filter(|p| p.covers_row(r)).collect();
+                    let old_row: Vec<&Placement> = before.placements.iter().filter(|p| p.covers_row(r)).collect();
+                    now_row != old_row
+                })
+                .collect(),
+        )
+    }
+
+    /// Plain-text summary of active Kitty image placements on this screen.
+    pub fn image_summary(&self) -> Vec<String> {
+        self.placements
+            .iter()
+            .map(|p| {
+                let pid = if p.placement_id > 0 { format!(" p={}", p.placement_id) } else { String::new() };
+                let z = if p.z_index != 0 { format!(" z={}", p.z_index) } else { String::new() };
+                format!(
+                    "id {}{pid} at {},{} ({}x{} cells, {}x{} px{z})",
+                    p.image_id, p.row, p.col, p.cols, p.rows, p.image.width, p.image.height
+                )
+            })
+            .collect()
     }
 
     /// Where the text changed, as rectangles. Panes share rows, so a change in
@@ -454,6 +488,11 @@ impl Screen {
                 }
             }
         }
+        for p in &self.placements {
+            let right = p.col.saturating_add(p.cols as i32).clamp(0, self.cols as i32) as usize;
+            let bottom = p.row.saturating_add(p.rows as i32).clamp(0, self.rows as i32) as usize;
+            extent = (extent.0.max(right), extent.1.max(bottom));
+        }
         extent
     }
 
@@ -518,7 +557,10 @@ impl Screen {
     pub fn reads_like(&self, other: &Screen) -> bool {
         let moves = |c: char| c.is_ascii_digit() || matches!(c, '\u{2800}'..='\u{28ff}' | '▀'..='▟' | '◐'..='◓');
         let shape = |s: &Screen, r: usize| s.row_text(r).replace(moves, "0");
+        let same_images = self.placements.len() == other.placements.len()
+            && self.placements.iter().zip(&other.placements).all(|(a, b)| a.visual_key() == b.visual_key());
         (self.cols, self.rows, self.exited) == (other.cols, other.rows, other.exited)
+            && same_images
             && (0..self.rows).all(|r| self.row_text(r) == other.row_text(r) || shape(self, r) == shape(other, r))
     }
 

@@ -5,9 +5,14 @@
 //! blocks and other shapes that must touch are drawn here instead of taken from
 //! a font. A character nobody can draw becomes a small box, never an error.
 
+use crate::kitty::{Placement, CELL_PIXEL_H, CELL_PIXEL_W};
 use crate::screen::{Cell, Rgb, Screen};
 use std::collections::{BTreeSet, HashMap};
-use tiny_skia::{FillRule, Mask, Path, PathBuilder, Rect, Stroke, Transform};
+use tiny_skia::{
+    BlendMode, Color, ColorU8, FillRule, FilterQuality, Mask, Path, PathBuilder, Pixmap, PixmapPaint,
+    Rect, Stroke, Transform,
+};
+use tui_test::CellColor;
 use ttf_parser::Face;
 
 pub struct Shot<'a> {
@@ -218,34 +223,52 @@ fn wrap(boxes: &[(usize, usize)], order: &[usize], limit: usize, gap: usize) -> 
 // ---------------------------------------------------------------- canvas
 
 struct Canvas {
-    width: usize,
-    rgb: Vec<u8>,
+    pixmap: Pixmap,
+    has_images: bool,
 }
 
 impl Canvas {
     fn new(width: usize, height: usize, color: Rgb) -> Canvas {
-        Canvas { width, rgb: color.repeat(width * height) }
+        let mut pixmap = Pixmap::new(width.max(1) as u32, height.max(1) as u32)
+            .expect("canvas size is bounded by Layout");
+        pixmap.fill(Color::from_rgba8(color[0], color[1], color[2], 255));
+        Canvas { pixmap, has_images: false }
+    }
+
+    fn width(&self) -> usize {
+        self.pixmap.width() as usize
     }
 
     fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb) {
-        for row in self.rgb.chunks_exact_mut(self.width * 3).skip(y).take(h) {
-            for pixel in row.chunks_exact_mut(3).skip(x).take(w) {
-                pixel.copy_from_slice(&color);
+        let stride = self.width();
+        let height = self.pixmap.height() as usize;
+        if x >= stride || y >= height || w == 0 || h == 0 {
+            return;
+        }
+        let w = w.min(stride - x);
+        let h = h.min(height - y);
+        let px = [color[0], color[1], color[2], 255];
+        for row in self.pixmap.data_mut().chunks_exact_mut(stride * 4).skip(y).take(h) {
+            for pixel in row.chunks_exact_mut(4).skip(x).take(w) {
+                pixel.copy_from_slice(&px);
             }
         }
     }
 
     fn stamp(&mut self, x: usize, y: usize, stamp: &Stamp, color: Rgb) {
+        let width = self.width();
+        let data = self.pixmap.data_mut();
         for &(dx, dy, cover) in stamp {
             let (x, y) = (x as i32 + dx as i32, y as i32 + dy as i32);
-            if x < 0 || y < 0 || x as usize >= self.width {
+            if x < 0 || y < 0 || x as usize >= width {
                 continue;
             }
-            let at = (y as usize * self.width + x as usize) * 3;
-            let Some(pixel) = self.rgb.get_mut(at..at + 3) else { continue };
-            for (old, new) in pixel.iter_mut().zip(color) {
+            let at = (y as usize * width + x as usize) * 4;
+            let Some(pixel) = data.get_mut(at..at + 4) else { continue };
+            for (old, new) in pixel[..3].iter_mut().zip(color) {
                 *old = ((*old as u32 * (255 - cover as u32) + new as u32 * cover as u32 + 127) / 255) as u8;
             }
+            pixel[3] = 255;
         }
     }
 
@@ -275,6 +298,137 @@ impl Canvas {
         }
     }
 
+    fn placements(
+        &mut self,
+        screen_x: usize,
+        screen_y: usize,
+        cell_w: usize,
+        cell_h: usize,
+        screen: &Screen,
+        z_filter: impl Fn(i32) -> bool,
+    ) {
+        if screen.placements.is_empty() || screen.cols == 0 || screen.rows == 0 || cell_w == 0 || cell_h == 0 {
+            return;
+        }
+        let screen_w = screen.cols * cell_w;
+        let screen_h = screen.rows * cell_h;
+        for p in screen.placements.iter().filter(|p| z_filter(p.z_index)) {
+            if self.draw_placement(screen_x, screen_y, screen_w, screen_h, cell_w, cell_h, p) {
+                self.has_images = true;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_placement(
+        &mut self,
+        screen_x: usize,
+        screen_y: usize,
+        screen_w: usize,
+        screen_h: usize,
+        cell_w: usize,
+        cell_h: usize,
+        p: &Placement,
+    ) -> bool {
+        let img = &p.image;
+        if img.width == 0 || img.height == 0 {
+            return false;
+        }
+        let (sx, sy, sw, sh) = match p.src_rect {
+            Some((x, y, w, h)) => {
+                let x = x.min(img.width);
+                let y = y.min(img.height);
+                let w = if w == 0 { img.width - x } else { w.min(img.width - x) };
+                let h = if h == 0 { img.height - y } else { h.min(img.height - y) };
+                (x, y, w, h)
+            }
+            None => (0, 0, img.width, img.height),
+        };
+        if sw == 0 || sh == 0 {
+            return false;
+        }
+
+        let cw = cell_w as f32;
+        let ch = cell_h as f32;
+        let x_off = p.x_offset as f32 * (cw / f32::from(CELL_PIXEL_W));
+        let y_off = p.y_offset as f32 * (ch / f32::from(CELL_PIXEL_H));
+        let box_x = screen_x as f32 + p.col as f32 * cw + x_off;
+        let box_y = screen_y as f32 + p.row as f32 * ch + y_off;
+
+        let (draw_x, draw_y, draw_w, draw_h) = match (p.fit_cols, p.fit_rows) {
+            // Both `c` and `r` given: aspect-ratio-preserving fit centered inside `c×r` minus offsets (Ghostty letterboxing).
+            (Some(c), Some(r)) => {
+                let box_w = (c as f32 * cw - x_off).max(1.0);
+                let box_h = (r as f32 * ch - y_off).max(1.0);
+                let scale = (box_w / sw as f32).min(box_h / sh as f32);
+                let dw = (sw as f32 * scale).max(1.0);
+                let dh = (sh as f32 * scale).max(1.0);
+                (box_x + (box_w - dw) * 0.5, box_y + (box_h - dh) * 0.5, dw, dh)
+            }
+            (Some(c), None) => {
+                let dw = (c as f32 * cw - x_off).max(1.0);
+                let dh = (dw * sh as f32 / sw as f32).max(1.0);
+                (box_x, box_y, dw, dh)
+            }
+            (None, Some(r)) => {
+                let dh = (r as f32 * ch - y_off).max(1.0);
+                let dw = (dh * sw as f32 / sh as f32).max(1.0);
+                (box_x, box_y, dw, dh)
+            }
+            (None, None) => {
+                let scale = cw / f32::from(CELL_PIXEL_W);
+                let dw = (sw as f32 * scale).max(1.0);
+                let dh = (sh as f32 * scale).max(1.0);
+                (box_x, box_y, dw, dh)
+            }
+        };
+
+        // Strictly clip to the terminal viewport so images never bleed into borders, rulers, or sibling shots.
+        let clip_x0 = screen_x as i32;
+        let clip_y0 = screen_y as i32;
+        let clip_x1 = (screen_x + screen_w) as i32;
+        let clip_y1 = (screen_y + screen_h) as i32;
+        let vis_x0 = (draw_x.floor() as i32).max(clip_x0);
+        let vis_y0 = (draw_y.floor() as i32).max(clip_y0);
+        let vis_x1 = ((draw_x + draw_w).ceil() as i32).min(clip_x1);
+        let vis_y1 = ((draw_y + draw_h).ceil() as i32).min(clip_y1);
+        if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
+            return false;
+        }
+
+        let Some(src) = build_premultiplied_mipmap(&img.rgba, img.width, sx, sy, sw, sh, draw_w, draw_h) else {
+            return false;
+        };
+        let vis_w = (vis_x1 - vis_x0) as u32;
+        let vis_h = (vis_y1 - vis_y0) as u32;
+        let Some(mut clipped) = Pixmap::new(vis_w, vis_h) else { return false };
+
+        let scale_x = draw_w / src.width() as f32;
+        let scale_y = draw_h / src.height() as f32;
+        let tx = draw_x - vis_x0 as f32;
+        let ty = draw_y - vis_y0 as f32;
+        let exact_1to1 = (scale_x - 1.0).abs() < 1e-3
+            && (scale_y - 1.0).abs() < 1e-3
+            && (tx - tx.round()).abs() < 1e-3
+            && (ty - ty.round()).abs() < 1e-3;
+        let paint = PixmapPaint {
+            opacity: 1.0,
+            blend_mode: BlendMode::Source,
+            quality: if exact_1to1 { FilterQuality::Nearest } else { FilterQuality::Bilinear },
+        };
+        let transform = Transform::from_row(scale_x, 0.0, 0.0, scale_y, tx, ty);
+        clipped.draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
+        self.pixmap.draw_pixmap(
+            vis_x0,
+            vis_y0,
+            clipped.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        true
+    }
+
     fn screen(&mut self, pen: &mut Pen, x: usize, y: usize, screen: &Screen) {
         let (w, h) = (pen.w, pen.h);
         let palette = &screen.palette;
@@ -287,14 +441,22 @@ impl Canvas {
             (r, if second_half { c - 1 } else { c })
         });
 
+        // Kitty z < -2^30 sits behind non-default cell backgrounds.
+        self.placements(x, y, w, h, screen, |z| z < -1_073_741_824);
+
         // Backgrounds first, so that no cell cuts off what leans out of its neighbour.
         for (r, c) in cells() {
             let Some(cell) = screen.cell(r, c) else { continue };
+            let explicit_bg = cell.style.bg != CellColor::Default || cell.style.inverse;
             let (_, bg) = palette.drawn(&cell.style);
-            if bg != palette.bg {
+            if explicit_bg || bg != palette.bg {
                 self.fill(x + c * w, y + r * h, w, h, bg);
             }
         }
+
+        // Kitty -2^30 <= z < 0 sits above cell backgrounds, behind text glyphs.
+        self.placements(x, y, w, h, screen, |z| (-1_073_741_824..0).contains(&z));
+
         for (r, c) in cells() {
             let Some(cell) = screen.cell(r, c) else { continue };
             if cell.ch.is_empty() {
@@ -320,22 +482,116 @@ impl Canvas {
                 self.fill(left, top + pen.baseline - w / 2, span * w, pen.line, fg);
             }
         }
+
+        // Kitty z >= 0 sits above text glyphs.
+        self.placements(x, y, w, h, screen, |z| z >= 0);
     }
 
     fn png(&self) -> Result<Vec<u8>, String> {
+        let width = self.pixmap.width();
+        let height = self.pixmap.height();
+        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for px in self.pixmap.data().chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
         let mut out = Vec::new();
-        let height = self.rgb.len() / (self.width * 3);
-        let mut encoder = png::Encoder::new(&mut out, self.width as u32, height as u32);
+        let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgb);
-        // Flat areas pack best unfiltered: a quarter of the size of the fast setting.
         encoder.set_compression(png::Compression::Default);
-        encoder.set_filter(png::FilterType::NoFilter);
+        // Flat text packs best unfiltered; photographic images compress much better with Sub.
+        encoder.set_filter(if self.has_images {
+            png::FilterType::Sub
+        } else {
+            png::FilterType::NoFilter
+        });
         encoder
             .write_header()
-            .and_then(|mut writer| writer.write_image_data(&self.rgb))
+            .and_then(|mut writer| writer.write_image_data(&rgb))
             .map_err(|e| format!("could not encode the picture: {e}"))?;
         Ok(out)
     }
+}
+
+/// Extracts `(sx, sy, sw, sh)` from straight RGBA into a premultiplied `Pixmap`,
+/// applying progressive 2x box downsampling when shrinking sharply so high-res
+/// images stay crisp without bilinear aliasing.
+#[allow(clippy::too_many_arguments)]
+fn build_premultiplied_mipmap(
+    rgba: &[u8],
+    img_w: u32,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    dst_w: f32,
+    dst_h: f32,
+) -> Option<Pixmap> {
+    let mut cur_w = sw as usize;
+    let mut cur_h = sh as usize;
+    let mut cur = vec![0u8; cur_w * cur_h * 4];
+    let stride = img_w as usize * 4;
+    for row in 0..cur_h {
+        let src_off = (sy as usize + row) * stride + sx as usize * 4;
+        let dst_off = row * cur_w * 4;
+        let src_row = rgba.get(src_off..src_off + cur_w * 4)?;
+        let dst_row = &mut cur[dst_off..dst_off + cur_w * 4];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            let pm = ColorU8::from_rgba(s[0], s[1], s[2], s[3]).premultiply();
+            d[0] = pm.red();
+            d[1] = pm.green();
+            d[2] = pm.blue();
+            d[3] = pm.alpha();
+        }
+    }
+    while cur_w > 1 && cur_w as f32 >= dst_w * 2.0 {
+        let next_w = cur_w / 2;
+        let odd_tail = cur_w % 2 == 1;
+        let mut next = vec![0u8; next_w * cur_h * 4];
+        for y in 0..cur_h {
+            for x in 0..next_w {
+                let a = (y * cur_w + x * 2) * 4;
+                let b = a + 4;
+                let d = (y * next_w + x) * 4;
+                if odd_tail && x + 1 == next_w {
+                    let c_idx = b + 4;
+                    for ch in 0..4 {
+                        next[d + ch] = ((cur[a + ch] as u16 + cur[b + ch] as u16 + cur[c_idx + ch] as u16 + 1) / 3) as u8;
+                    }
+                } else {
+                    for ch in 0..4 {
+                        next[d + ch] = (cur[a + ch] as u16 + cur[b + ch] as u16).div_ceil(2) as u8;
+                    }
+                }
+            }
+        }
+        cur = next;
+        cur_w = next_w;
+    }
+    while cur_h > 1 && cur_h as f32 >= dst_h * 2.0 {
+        let next_h = cur_h / 2;
+        let odd_tail = cur_h % 2 == 1;
+        let mut next = vec![0u8; cur_w * next_h * 4];
+        for y in 0..next_h {
+            let r0 = (y * 2) * cur_w * 4;
+            let r1 = (y * 2 + 1) * cur_w * 4;
+            let d = y * cur_w * 4;
+            if odd_tail && y + 1 == next_h {
+                let r2 = (y * 2 + 2) * cur_w * 4;
+                for i in 0..cur_w * 4 {
+                    next[d + i] = ((cur[r0 + i] as u16 + cur[r1 + i] as u16 + cur[r2 + i] as u16 + 1) / 3) as u8;
+                }
+            } else {
+                for i in 0..cur_w * 4 {
+                    next[d + i] = (cur[r0 + i] as u16 + cur[r1 + i] as u16).div_ceil(2) as u8;
+                }
+            }
+        }
+        cur = next;
+        cur_h = next_h;
+    }
+    let mut pixmap = Pixmap::new(cur_w as u32, cur_h as u32)?;
+    pixmap.data_mut().copy_from_slice(&cur);
+    Some(pixmap)
 }
 
 /// Columns the character at this cell takes: two when an empty cell follows.
@@ -1262,5 +1518,116 @@ mod tests {
         let small = sized(10, 3);
         let image = render(&[Shot { label: Some("a very long label".into()), screen: &small }], &Options::default());
         assert_eq!(image.unwrap().width, 120);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_placement(
+        id: u32,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        row: i32,
+        col: i32,
+        cols: u32,
+        rows: u32,
+        z_index: i32,
+        seq: u64,
+    ) -> Placement {
+        let content_hash = crate::kitty::hash_image_content(w, h, &rgba);
+        Placement {
+            image_id: id,
+            placement_id: 0,
+            image: std::sync::Arc::new(crate::kitty::KittyImage {
+                id,
+                number: None,
+                width: w,
+                height: h,
+                rgba: std::sync::Arc::from(rgba),
+                content_hash,
+            }),
+            row,
+            col,
+            cols,
+            rows,
+            fit_cols: Some(cols),
+            fit_rows: Some(rows),
+            x_offset: 0,
+            y_offset: 0,
+            src_rect: None,
+            z_index,
+            seq,
+        }
+    }
+
+    #[test]
+    fn kitty_placement_renders_at_exact_cell_coordinates_with_letterboxing() {
+        let mut s = screen(&["          "; 4]);
+        // Square 20x20 pure red image inside 4x1 cells (40x20 px):
+        // aspect-preserving fit centers it at x in [10..30) within the 40px box,
+        // leaving transparent letterbox bars at cols 0 and 3 (pixels [0..10) and [30..40)).
+        let red = [255u8, 0, 0, 255].repeat(20 * 20);
+        s.placements.push(make_placement(1, 20, 20, red, 1, 2, 4, 1, 0, 1));
+        let img = decode(&one(&s, &Options::default()));
+        let bg = s.palette.bg;
+        // Cell (1, 2) is the left letterbox column -> terminal background.
+        assert!(img.cell(1, 2).iter().all(|&p| p == bg));
+        // Cells (1, 3) and (1, 4) are the centered 20x20 red square -> pure red!
+        assert!(img.cell(1, 3).iter().all(|&p| p == [255, 0, 0]));
+        assert!(img.cell(1, 4).iter().all(|&p| p == [255, 0, 0]));
+        // Cell (1, 5) is the right letterbox column -> terminal background.
+        assert!(img.cell(1, 5).iter().all(|&p| p == bg));
+        // Row 0 is untouched.
+        assert!(img.cell(0, 3).iter().all(|&p| p == bg));
+    }
+
+    #[test]
+    fn kitty_z_order_places_negative_behind_text_and_non_negative_above_text() {
+        let mut s = screen(&["████"]);
+        // Solid blue 10x20 image at (0, 0) with z=-1 (behind text) and (0, 2) with z=0 (above text).
+        let blue = [0u8, 0, 255, 255].repeat(10 * 20);
+        s.placements.push(make_placement(1, 10, 20, blue.clone(), 0, 0, 1, 1, -1, 1));
+        s.placements.push(make_placement(2, 10, 20, blue, 0, 2, 1, 1, 0, 2));
+        let img = decode(&one(&s, &Options::default()));
+        let fg = s.palette.fg;
+        // Cell (0, 0): full block █ covers the z=-1 image completely -> fg color!
+        assert!(img.cell(0, 0).iter().all(|&p| p == fg));
+        // Cell (0, 2): z=0 image sits above full block █ -> pure blue!
+        assert!(img.cell(0, 2).iter().all(|&p| p == [0, 0, 255]));
+    }
+
+    #[test]
+    fn kitty_alpha_blends_and_clips_strictly_to_screen_bounds() {
+        let mut s = screen(&["    ", "    "]);
+        // Semi-transparent white (alpha ~128) matching 5x2 cell aspect (50x40 px),
+        // placed at row -1, col 1 so it overflows both the top edge and the right edge.
+        let rgba = [255u8, 255, 255, 128].repeat(50 * 40);
+        s.placements.push(make_placement(1, 50, 40, rgba, -1, 1, 5, 2, 0, 1));
+        let img = decode(&one(&s, &Options::default()));
+        // Screen top-left is at (10, 10); frame border is at y=9 and x=50 (10 + 4*10).
+        // Border pixels MUST remain FRAME (no image bleed outside viewport!).
+        assert_eq!(img.at(25, 9), FRAME);
+        assert_eq!(img.at(50, 15), FRAME);
+        // Visible clipped cell (0, 2) is blended between palette.bg and white.
+        let px = img.cell(0, 2)[105];
+        assert!(px[0] > s.palette.bg[0] + 80 && px[0] < 200, "unexpected blended pixel {px:?}");
+        // Row 1 is below the image -> untouched background.
+        assert!(img.cell(1, 2).iter().all(|&p| p == s.palette.bg));
+    }
+
+    #[test]
+    fn kitty_source_crop_and_deep_z_behind_cell_background() {
+        let mut s = screen(&["  "]);
+        s.cells[0].style.bg = CellColor::Rgb(0, 200, 0);
+        // 2x1 image: left pixel red, right pixel blue; crop to right pixel (x=1, y=0, w=1, h=1).
+        let rgba = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        let mut p = make_placement(1, 2, 1, rgba, 0, 0, 2, 1, -1_073_741_825, 1);
+        p.src_rect = Some((1, 0, 1, 1));
+        // Fit into 1x1 -> actually 2x1 cells = 20x20 px, 1x1 square fills entire 20x20!
+        s.placements.push(p);
+        let img = decode(&one(&s, &Options::default()));
+        // Cell (0, 0) has explicit green bg, which covers z < -2^30!
+        assert!(img.cell(0, 0).iter().all(|&p| p == [0, 200, 0]));
+        // Cell (0, 1) has default bg, so the cropped blue pixel shows through!
+        assert!(img.cell(0, 1).iter().all(|&p| p == [0, 0, 255]));
     }
 }
