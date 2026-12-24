@@ -1,14 +1,21 @@
 # Tests and builds on every push. When the version in Cargo.toml is new, main
-# also becomes a release, and that is what the install command downloads.
+# also becomes a release, tests the Homebrew formula on every platform, and
+# updates yungibly/homebrew-tap.
 name: build
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# One main run at a time, so that two never write to the release or tap at once.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -37,24 +44,137 @@ jobs:
 
   release:
     needs: build
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      update_tap: ${{ steps.release.outputs.update_tap }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - name: Release this version, unless it is out already
+      - name: Release this version and write the Homebrew formula
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
           if gh release view "$tag" > /dev/null 2>&1; then
-            echo "$tag is already released; raise the version in Cargo.toml for a new one"
+            echo "$tag is already released"
+            tap_version=""
+            if content="$(gh api repos/yungibly/homebrew-tap/contents/Formula/tuipeek.rb --jq '.content' 2>/dev/null)"; then
+              tap_version="$(printf '%s' "$content" | base64 -d | sed -n 's/^  version "\(.*\)"/\1/p' | head -1)"
+            fi
+            if [ "$tap_version" = "$version" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+              echo "yungibly/homebrew-tap already has $tag; raise the version in Cargo.toml for a new release"
+              echo "update_tap=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            gh release download "$tag" -p SHA256SUMS -O dist/SHA256SUMS --clobber
+            scripts/formula.sh dist/SHA256SUMS > tuipeek.rb
+            ruby -c tuipeek.rb
+          else
+            (cd dist && sha256sum -- *.tar.gz | tee SHA256SUMS)
+            scripts/formula.sh dist/SHA256SUMS > tuipeek.rb
+            ruby -c tuipeek.rb
+            gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS \
+              --target "$GITHUB_SHA" --title "$tag" --generate-notes
+          fi
+
+          echo "update_tap=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: steps.release.outputs.update_tap == 'true'
+        with:
+          name: homebrew-formula
+          path: tuipeek.rb
+          if-no-files-found: error
+          retention-days: 14
+
+  homebrew-test:
+    name: Homebrew install (${{ matrix.os }})
+    needs: release
+    if: needs.release.outputs.update_tap == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: homebrew-formula
+          path: formula
+      - name: Find Linux Homebrew
+        if: runner.os == 'Linux'
+        run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Install from the published archive and test the formula
+        run: |
+          tap="$(brew --repository)/Library/Taps/yungibly/homebrew-release-test"
+          mkdir -p "$tap/Formula"
+          cp formula/tuipeek.rb "$tap/Formula/tuipeek.rb"
+          git -C "$tap" init
+          brew install yungibly/release-test/tuipeek
+          brew test yungibly/release-test/tuipeek
+
+  homebrew:
+    name: Update the Homebrew tap
+    needs: [release, homebrew-test]
+    if: needs.release.outputs.update_tap == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Without the token the release still stands. The formula waits in the
+      # homebrew-formula artifact for someone to commit it to the tap.
+      - name: Check for the tap token
+        id: token
+        env:
+          BREW_TAP_TOKEN: ${{ secrets.BREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$BREW_TAP_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::BREW_TAP_TOKEN is not set, so yungibly/homebrew-tap was not updated."
+          fi
+      - uses: actions/download-artifact@v8
+        if: steps.token.outputs.present == 'true'
+        with:
+          name: homebrew-formula
+          path: formula
+      - uses: actions/checkout@v7
+        if: steps.token.outputs.present == 'true'
+        with:
+          repository: yungibly/homebrew-tap
+          token: ${{ secrets.BREW_TAP_TOKEN }}
+          path: tap
+      - name: Commit the formula
+        if: steps.token.outputs.present == 'true'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          mkdir -p tap/Formula
+          cp formula/tuipeek.rb tap/Formula/tuipeek.rb
+          cd tap
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Formula/tuipeek.rb
+          if git diff --cached --quiet; then
+            echo 'The formula is already up to date.'
             exit 0
           fi
-          (cd dist && sha256sum *.tar.gz | tee SHA256SUMS)
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --generate-notes
+          git commit -m "tuipeek v$VERSION"
+          git pull --rebase
+          git push

@@ -39,7 +39,13 @@ tell which item is selected.
 
 ## Install
 
-Linux and macOS, on Intel or ARM. One file, nothing else needed:
+Linux and macOS, on Intel or ARM. With [Homebrew](https://brew.sh):
+
+```sh
+brew install yungibly/tap/tuipeek
+```
+
+Or download the one binary by itself:
 
 ```sh
 mkdir -p ~/.local/bin && curl -fsSL "https://github.com/yungibly/tuipeek/releases/latest/download/tuipeek-$(uname -s)-$(uname -m).tar.gz" | tar xz -C ~/.local/bin
@@ -89,7 +95,8 @@ apps, with recordings and Windows support, use tui-test itself.
 ## Releasing
 
 Raise `version` in `Cargo.toml` and push to `main`. If the tests pass on all four
-platforms, GitHub builds and publishes the release.
+platforms, GitHub builds and publishes the release, tests the Homebrew formula on
+each platform, and updates [`yungibly/homebrew-tap`](https://github.com/yungibly/homebrew-tap).
 
 ## Licence
 
