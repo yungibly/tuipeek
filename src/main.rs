@@ -4,8 +4,10 @@ mod busy;
 mod film;
 mod image;
 mod keys;
+mod kitty;
 mod screen;
 mod server;
+mod terminal;
 
 use film::Film;
 use serde::{Deserialize, Serialize};

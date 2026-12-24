@@ -963,9 +963,12 @@ dependencies = [
 name = "tuipeek"
 version = "0.2.0"
 dependencies = [
+ "base64",
+ "flate2",
  "fontdb",
  "libc",
  "png",
+ "portable-pty",
  "serde",
  "serde_json",
  "tiny-skia",

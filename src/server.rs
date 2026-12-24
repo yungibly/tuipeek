@@ -5,7 +5,8 @@ use crate::busy;
 use crate::film::{Film, Rolling};
 use crate::image::{self, Shot};
 use crate::keys;
-use crate::screen::{clip, ranges, words, Cell, Found, Mouse, Palette, Region, Restyle, Rgb, Screen, Style};
+use crate::screen::{clip, ranges, words, Found, Mouse, Palette, Region, Restyle, Rgb, Screen, Style};
+use crate::terminal::{SpawnConfig, Terminal};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -14,8 +15,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tui_test::logger::Logger;
-use tui_test::{Engine, KeyAction, Operation, OperationResult};
 
 /// Strict: a newer client may ask for something this version does not know.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,7 +241,7 @@ struct Settled {
 
 struct Server {
     name: String,
-    engine: Arc<Engine>,
+    terminal: Arc<Terminal>,
     /// Who is waiting for the current answer.
     client: Option<UnixStream>,
     /// Why there is no app at all: the last attempt to start it failed.
@@ -294,7 +293,7 @@ struct Shared {
     /// Held by whichever request is being carried out; the others queue.
     server: Mutex<Option<Server>>,
     /// Outside the lock, so that `stop` can interrupt a request in progress.
-    engine: Arc<Engine>,
+    terminal: Arc<Terminal>,
     last_used: Mutex<Instant>,
 }
 
@@ -308,7 +307,7 @@ pub fn serve(name: &str, socket: &Path) -> std::io::Result<()> {
         name: name.into(),
         socket: socket.into(),
         server: Mutex::new(None),
-        engine: Arc::new(Engine::new(name.into(), Arc::new(Logger::disabled()), socket.with_extension("cast"))),
+        terminal: Arc::new(Terminal::new()),
         last_used: Mutex::new(Instant::now()),
     });
     loop {
@@ -387,7 +386,7 @@ impl Shared {
         }
         let response = match (request, slot.as_mut()) {
             (Request::Start { .. }, Some(_)) => Response::fail("an app is already running here\n".into()),
-            (Request::Start { launch, view, film }, None) => match Server::start(&self.name, self.engine.clone(), launch, view, film) {
+            (Request::Start { launch, view, film }, None) => match Server::start(&self.name, self.terminal.clone(), launch, view, film) {
                 Ok((server, response)) => {
                     *slot = Some(server);
                     response
@@ -415,11 +414,11 @@ impl Shared {
     fn stop(&self) {
         // First, so that a new session of this name can never lose its socket.
         let _ = std::fs::remove_file(&self.socket);
-        self.engine.interrupt();
-        let engine = self.engine.clone();
+        self.terminal.interrupt();
+        let terminal = self.terminal.clone();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = engine.execute(Operation::Close);
+            terminal.close();
             let _ = done.send(());
         });
         let _ = finished.recv_timeout(Duration::from_secs(3));
@@ -438,11 +437,11 @@ fn reply(mut stream: &UnixStream, response: &Response) -> std::io::Result<()> {
 }
 
 impl Server {
-    fn start(name: &str, engine: Arc<Engine>, launch: Launch, view: View, film: Option<Film>) -> Result<(Server, Response), String> {
+    fn start(name: &str, terminal: Arc<Terminal>, launch: Launch, view: View, film: Option<Film>) -> Result<(Server, Response), String> {
         let filmed = film.is_some();
         let mut server = Server {
             name: name.into(),
-            engine,
+            terminal,
             client: None,
             down: None,
             size: (launch.cols, launch.rows),
@@ -485,6 +484,11 @@ impl Server {
             program = Path::new(&self.launch.cwd).join(&program).display().to_string();
         }
         let mut env = vec![("COLORTERM".to_string(), "truecolor".to_string())];
+        if !matches!(self.launch.colors, Some(0) | Some(16)) {
+            // Advertise Ghostty-compatible graphics & keyboard capabilities by default;
+            // apps can also probe actively via Kitty `a=q` / XTVERSION, and `--env TERM_PROGRAM=` overrides.
+            env.push(("TERM_PROGRAM".to_string(), "ghostty".to_string()));
+        }
         let locale = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
         if !["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|k| locale(k)) {
             // Containers often have none, and then apps garble anything but ASCII.
@@ -495,29 +499,17 @@ impl Server {
             env.push(("COLORFGBG".to_string(), "0;15".to_string()));
         }
         env.extend(self.launch.env.clone());
-        self.engine
-            .execute(Operation::Run(tui_test::RunOptions {
-                backend: tui_test::Backend::Alacritty,
+        self.terminal
+            .spawn(SpawnConfig {
                 program,
                 args: self.launch.argv[1..].to_vec(),
                 profile: profile(&Self::palette_base(self.launch.light)),
                 cols: self.size.0,
                 rows: self.size.1,
-                cwd: Some(self.launch.cwd.clone()),
+                cwd: self.launch.cwd.clone(),
                 env,
-                wait_ready: None,
-                restart: true,
-                timeouts: Default::default(),
-                recording: Default::default(),
-                style: Default::default(),
-            }))
-            .map(|_| ())
-            .map_err(|e| {
-                let why = e.to_string();
-                // The library lists every PATH entry; the first line says it all.
-                let why = if why.contains("No viable candidates") { "not found on PATH" } else { why.as_str() };
-                format!("could not start {:?}: {why}", self.launch.argv[0])
             })
+            .map_err(|why| format!("could not start {:?}: {why}", self.launch.argv[0]))
     }
 
     /// The screen right now. Fails if there is no terminal to look at, which
@@ -526,15 +518,15 @@ impl Server {
         if let Some(why) = &self.down {
             return Err(format!("the app is not running: {why}\nFix that, then `tuipeek replay`."));
         }
-        Self::read(&self.engine, self.launch.light)
+        Self::read(&self.terminal, self.launch.light)
     }
 
     /// The screen at this very moment, but not one that is only half drawn.
-    fn glimpse(engine: &Engine, light: bool) -> Result<Screen, String> {
-        let mut last = Self::read(engine, light)?;
+    fn glimpse(terminal: &Terminal, light: bool) -> Result<Screen, String> {
+        let mut last = Self::read(terminal, light)?;
         for _ in 0..5 {
             std::thread::sleep(BLINK);
-            let screen = Self::read(engine, light)?;
+            let screen = Self::read(terminal, light)?;
             if screen.same_as(&last) {
                 break;
             }
@@ -543,103 +535,12 @@ impl Server {
         Ok(last)
     }
 
-    fn read(engine: &Engine, light: bool) -> Result<Screen, String> {
-        let broken = |e: String| {
-            format!("lost sight of the app, the terminal emulator stopped: {e}\n`tuipeek replay` starts it again.")
-        };
-        let state = match engine.execute(Operation::State) {
-            Ok(OperationResult::State(state)) => state,
-            Ok(_) => return Err(broken("unexpected answer".into())),
-            Err(e) => return Err(broken(e.to_string())),
-        };
-        let (cols, rows) = (state.cols, state.rows);
-        let cells = match engine.execute(Operation::Cells { x: 0, y: 0, w: cols, h: rows }) {
-            Ok(OperationResult::Cells(cells)) => cells,
-            Ok(_) => return Err(broken("unexpected answer".into())),
-            Err(e) => return Err(broken(e.to_string())),
-        };
-        let blank = Cell { ch: " ".into(), style: Style::default() };
-        let mut grid = vec![blank; cols as usize * rows as usize];
-        for c in cells {
-            if let Some(slot) = grid.get_mut(c.y as usize * cols as usize + c.x as usize) {
-                // Apps move the cursor with tabs, and the emulator keeps the tab in
-                // the cell. One cell must stay one column.
-                let hidden = c.invisible || c.char.starts_with(|x: char| x.is_control());
-                let ch = if hidden { " ".into() } else { c.char };
-                let style = Style {
-                        fg: c.fg,
-                        bg: c.bg,
-                        bold: c.bold,
-                        dim: c.dim,
-                        italic: c.italic,
-                        underline: c.underline,
-                        strike: c.strike,
-                        inverse: c.inverse,
-                };
-                *slot = Cell { style: if ch == " " { style.on_blank() } else { style }, ch };
-            }
-        }
-        let mode = |name: &str| state.modes.get(name).copied().unwrap_or(false);
-        let mut left_on = Vec::new();
-        if mode("alternate_screen") {
-            left_on.push("still on the alternate screen".to_string());
-        }
-        if !state.cursor.visible {
-            left_on.push("cursor still hidden".into());
-        }
-        if state.mouse_mode != "none" {
-            left_on.push("mouse reporting still on".into());
-        }
-        if mode("bracketed_paste") {
-            left_on.push("bracketed paste still on".into());
-        }
-        if mode("focus_events") {
-            left_on.push("focus reporting still on".into());
-        }
-        if state.exited.is_some() && engine.frame().is_some_and(|f| !f.keyboard_mode.is_empty()) {
-            left_on.push("kitty keyboard mode still on".into());
-        }
-        if state.exited.is_some() && tty_is_raw() {
-            left_on.push("still in raw mode (typing would not show)".into());
-        }
-        Ok(Screen {
-            cols: cols as usize,
-            rows: rows as usize,
-            cells: grid,
-            cursor: state.cursor.visible.then_some((state.cursor.y as usize, state.cursor.x as usize)),
-            title: state.title.clone(),
-            exited: state.exited,
-            signal: state.exit_signal.clone(),
-            mouse: match state.mouse_mode.as_str() {
-                "none" => Mouse::Off,
-                "click" => Mouse::Clicks,
-                "drag" => Mouse::Drags,
-                _ => Mouse::Motion,
-            },
-            paste: mode("bracketed_paste"),
-            alternate: mode("alternate_screen"),
-            left_on,
-            palette: Self::palette(&state.colors, light),
-        })
+    fn read(terminal: &Terminal, light: bool) -> Result<Screen, String> {
+        terminal.snapshot(light, tty_is_raw)
     }
 
     fn palette_base(light: bool) -> Palette {
         if light { Palette::light() } else { Palette::default() }
-    }
-
-    fn palette(colors: &tui_test::TerminalColors, light: bool) -> Palette {
-        let read = |hex: &str| -> Option<Rgb> {
-            let n = u32::from_str_radix(hex.strip_prefix('#')?, 16).ok()?;
-            Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
-        };
-        let base = Self::palette_base(light);
-        Palette {
-            fg: read(&colors.foreground).unwrap_or(base.fg),
-            bg: read(&colors.background).unwrap_or(base.bg),
-            cursor: read(&colors.cursor).unwrap_or(base.cursor),
-            changed: colors.palette.iter().filter_map(|(i, hex)| Some((*i, read(hex)?))).collect(),
-            ansi: base.ansi,
-        }
     }
 
     /// Wait until the app has reacted and stopped drawing. Never sleeps longer
@@ -655,7 +556,7 @@ impl Server {
             let screen = self.capture()?;
             let now = Instant::now();
             if changed_at.is_some() {
-                let app = || self.engine.status().shell_pid.map(busy::family).unwrap_or_default();
+                let app = || self.terminal.child_pid().map(busy::family).unwrap_or_default();
                 if busy::working(family.get_or_insert_with(app)) {
                     busy_at = now;
                 }
@@ -727,7 +628,7 @@ impl Server {
             Request::Look { now, color, scrollback, rows, image, quiet_ms } => {
                 let settled = if now {
                     self.capture()?;
-                    let screen = Self::glimpse(&self.engine, self.launch.light)?;
+                    let screen = Self::glimpse(&self.terminal, self.launch.light)?;
                     Settled { screen, changed: false, took: Duration::ZERO, moving: Vec::new(), history: 0 }
                 } else {
                     self.settle(&self.seen, Duration::ZERO, Duration::from_millis(quiet_ms))?
@@ -758,8 +659,8 @@ impl Server {
     /// Start the film, if one was asked for: what it is about comes next.
     fn roll(&mut self, subject: &str) {
         if let Some(film) = self.film.take() {
-            let (engine, light) = (self.engine.clone(), self.launch.light);
-            self.rolling = Some(film.roll(subject, move || Self::glimpse(&engine, light)));
+            let (terminal, light) = (self.terminal.clone(), self.launch.light);
+            self.rolling = Some(film.roll(subject, move || Self::glimpse(&terminal, light)));
         }
     }
 
@@ -891,7 +792,7 @@ impl Server {
     /// Report one mouse event in the format the app asked for. Old curses
     /// versions, such as the one macOS comes with, know only the first.
     fn mouse(&self, code: u8, release: bool, row: u16, col: u16) -> Result<(), String> {
-        let modern = self.engine.monitor_mouse_size().is_some();
+        let modern = self.terminal.mouse_sgr();
         let bytes = if modern {
             format!("\x1b[<{code};{};{}{}", col + 1, row + 1, if release { 'm' } else { 'M' }).into_bytes()
         } else {
@@ -902,13 +803,12 @@ impl Server {
             });
             vec![0x1b, b'[', b'M', 32 + if release { NO_BUTTON } else { code }, place(col)?, place(row)?]
         };
-        self.engine.write_monitor_input_raw(&bytes).map_err(|e| e.to_string())
+        self.terminal.write_raw(&bytes)
     }
 
     /// Carry out one step. Waiting steps return the screen they ended on.
     fn perform(&mut self, step: &Step, now: &Screen, pace: Pace) -> Result<Option<Settled>, String> {
-        let run = |op: Operation| self.engine.execute(op).map(|_| ()).map_err(|e| e.to_string());
-        let write = |data: String| run(Operation::Write { data });
+        let write = |data: String| self.terminal.write_raw(data.as_bytes());
         let quiet = Duration::from_millis(pace.quiet_ms);
         match step {
             Step::Press(names) => {
@@ -926,7 +826,7 @@ impl Server {
                 let last = keys.len().saturating_sub(1);
                 for (i, key) in keys.into_iter().enumerate() {
                     let escape = key == "Escape";
-                    run(Operation::Key { keys: vec![key], action: KeyAction::Press })?;
+                    self.terminal.send_key(&key)?;
                     if i < last {
                         // Sent together, Escape then x would arrive as Alt+x.
                         std::thread::sleep(Duration::from_millis(if escape { 120 } else { 8 }));
@@ -1110,11 +1010,7 @@ impl Server {
             return Ok(Response::ok(out));
         }
         if scrollback {
-            return match self.engine.execute(Operation::Text { full: true }) {
-                Ok(OperationResult::Text(text)) => Ok(Response::ok(format!("{}\n", text.trim_end()))),
-                Ok(_) => Err("no text".into()),
-                Err(e) => Err(e.to_string()),
-            };
+            return self.terminal.full_text().map(|text| Response::ok(format!("{}\n", text.trim_end())));
         }
         let last = settled.screen.rows;
         if let Some((from, to)) = rows.filter(|(a, b)| *a >= last || a > b) {
@@ -1230,10 +1126,31 @@ impl Server {
                 .into_iter()
                 .filter(|r| !moving.contains(r))
                 .collect();
-            out.push_str(&if differ.is_empty() {
+            let images_changed = if back.screen.alternate {
+                back.screen.placements != before.screen.placements
+            } else {
+                !same_images_modulo_scroll(&before.screen.placements, &back.screen.placements)
+            };
+            if images_changed {
+                bad = true;
+            }
+            out.push_str(&if differ.is_empty() && !images_changed {
                 format!("back at {cols}x{rows}: same as before\n")
             } else if !back.screen.alternate {
-                self.leftovers(&printed, &moving, &before.screen, &back.screen)
+                let mut text = self.leftovers(&printed, &moving, &before.screen, &back.screen);
+                if images_changed {
+                    let msg = format!(
+                        "images changed on resize ({} -> {})\n",
+                        before.screen.placements.len(),
+                        back.screen.placements.len()
+                    );
+                    if text.ends_with("same as before, only scrolled\n") {
+                        text = format!("back at {cols}x{rows}: {msg}");
+                    } else {
+                        text.push_str(&format!("  and {msg}"));
+                    }
+                }
+                text
             } else {
                 format!(
                     "back at {cols}x{rows}: {} not the same as before (scrolled, a clock, leftovers, or state lost on resize?)\n",
@@ -1250,11 +1167,9 @@ impl Server {
 
     /// Everything printed so far, scrolled away or not, without empty lines.
     fn printed(&self) -> Vec<String> {
-        match self.engine.execute(Operation::Text { full: true }) {
-            Ok(OperationResult::Text(text)) => {
-                text.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.is_empty()).collect()
-            }
-            _ => Vec::new(),
+        match self.terminal.full_text() {
+            Ok(text) => text.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.is_empty()).collect(),
+            Err(_) => Vec::new(),
         }
     }
 
@@ -1315,7 +1230,7 @@ impl Server {
     fn resize_to(&mut self, cols: u16, rows: u16, quiet: Duration) -> Result<Settled, String> {
         let before = self.capture()?;
         let printed = self.printed();
-        self.engine.execute(Operation::Resize { cols, rows }).map_err(|e| e.to_string())?;
+        self.terminal.resize(cols, rows)?;
         self.size = (cols, rows);
         // The grid changes size at once; the app redraws a moment later.
         let resized = self.capture()?;
@@ -1448,10 +1363,7 @@ impl Server {
     }
 
     fn exit_text(&self, screen: &Screen) -> String {
-        let text = match self.engine.execute(Operation::Text { full: true }) {
-            Ok(OperationResult::Text(text)) => text,
-            _ => String::new(),
-        };
+        let text = self.terminal.full_text().unwrap_or_default();
         let lines: Vec<&str> = text.trim_end().lines().collect();
         // An error message in a narrow window is unreadable in pieces.
         let lines = if screen.exited == Some(0) { lines.iter().map(|l| l.to_string()).collect() } else { unwrapped(&lines, screen.cols) };
@@ -1502,7 +1414,15 @@ impl Server {
                 head.push_str(&format!("  nothing changed within {}", human(settled.took)));
             }
         } else if !full {
-            let look = if regions.is_empty() { " (looks only, same text)" } else { "" };
+            let look = if regions.is_empty() {
+                if now.placements != before.placements {
+                    " (images changed, same text)"
+                } else {
+                    " (looks only, same text)"
+                }
+            } else {
+                ""
+            };
             head.push_str(&format!("  changed {}{look}", ranges(&rows)));
         }
         if settled.changed && settled.moving.is_empty() && settled.took.as_millis() >= 500 {
@@ -1577,6 +1497,16 @@ impl Server {
             }
             if highlights.len() > 10 {
                 out.push_str(&format!("  and {} more\n", highlights.len() - 10));
+            }
+        }
+        if !now.placements.is_empty() && view != View::Brief && (full || now.placements != before.placements) {
+            let images = now.image_summary();
+            out.push_str("images:\n");
+            for img in images.iter().take(12) {
+                out.push_str(&format!("  {img}\n"));
+            }
+            if images.len() > 12 {
+                out.push_str(&format!("  and {} more\n", images.len() - 12));
             }
         }
         if let Some((row, col)) = now.cursor.filter(|_| view != View::Brief) {
@@ -1654,6 +1584,30 @@ fn profile(p: &Palette) -> tui_test::profile::Profile {
 
 fn crashed(screen: &Screen) -> i32 {
     i32::from(screen.exited.is_some_and(|c| c != 0))
+}
+
+/// Whether two placement lists show the exact same images, allowing a single
+/// uniform vertical scroll shift on the primary screen.
+fn same_images_modulo_scroll(before: &[crate::kitty::Placement], after: &[crate::kitty::Placement]) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    let Some(first_dy) = before.first().zip(after.first()).map(|(a, b)| b.row.saturating_sub(a.row)) else {
+        return true;
+    };
+    before.iter().zip(after).all(|(a, b)| {
+        b.row.saturating_sub(a.row) == first_dy
+            && a.col == b.col
+            && a.cols == b.cols
+            && a.rows == b.rows
+            && a.fit_cols == b.fit_cols
+            && a.fit_rows == b.fit_rows
+            && a.x_offset == b.x_offset
+            && a.y_offset == b.y_offset
+            && a.src_rect == b.src_rect
+            && a.z_index == b.z_index
+            && a.image.content_eq(&b.image)
+    })
 }
 
 fn human(d: Duration) -> String {
