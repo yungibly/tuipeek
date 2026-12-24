@@ -1,0 +1,137 @@
+# Generates, tests, and publishes Formula/tuipeek.rb in yungibly/homebrew-tap
+# for a published GitHub release. Called by build.yml on new releases, and
+# runnable manually via workflow_dispatch for any existing tag.
+name: homebrew
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.2.0)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (defaults to the version in Cargo.toml)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# One tap update at a time, so that two never write to the tap at once.
+concurrency:
+  group: homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  formula:
+    name: Write Homebrew formula
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.formula.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Generate and check tuipeek.rb
+        id: formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            tag="v${INPUT_TAG#v}"
+          else
+            tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          fi
+          version="${tag#v}"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -O SHA256SUMS --clobber
+          scripts/formula.sh SHA256SUMS "$version" > tuipeek.rb
+          ruby -c tuipeek.rb
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: homebrew-formula
+          path: tuipeek.rb
+          if-no-files-found: error
+          retention-days: 14
+
+  test:
+    name: Homebrew install (${{ matrix.os }})
+    needs: formula
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: homebrew-formula
+          path: formula
+      - name: Find Linux Homebrew
+        if: runner.os == 'Linux'
+        run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Install from the published archive and test the formula
+        run: |
+          tap="$(brew --repository)/Library/Taps/yungibly/homebrew-release-test"
+          mkdir -p "$tap/Formula"
+          cp formula/tuipeek.rb "$tap/Formula/tuipeek.rb"
+          git -C "$tap" init
+          brew install yungibly/release-test/tuipeek
+          brew test yungibly/release-test/tuipeek
+
+  publish:
+    name: Update the Homebrew tap
+    needs: [formula, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Without the token the release still stands. The formula waits in the
+      # homebrew-formula artifact for someone to commit it to the tap.
+      - name: Check for the tap token
+        id: token
+        env:
+          BREW_TAP_TOKEN: ${{ secrets.BREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$BREW_TAP_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::BREW_TAP_TOKEN is not set, so yungibly/homebrew-tap was not updated."
+          fi
+      - uses: actions/download-artifact@v8
+        if: steps.token.outputs.present == 'true'
+        with:
+          name: homebrew-formula
+          path: formula
+      - uses: actions/checkout@v7
+        if: steps.token.outputs.present == 'true'
+        with:
+          repository: yungibly/homebrew-tap
+          token: ${{ secrets.BREW_TAP_TOKEN }}
+          path: tap
+      - name: Commit the formula
+        if: steps.token.outputs.present == 'true'
+        env:
+          VERSION: ${{ needs.formula.outputs.version }}
+        run: |
+          mkdir -p tap/Formula
+          cp formula/tuipeek.rb tap/Formula/tuipeek.rb
+          cd tap
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Formula/tuipeek.rb
+          if git diff --cached --quiet; then
+            echo 'The formula is already up to date.'
+            exit 0
+          fi
+          git commit -m "tuipeek v$VERSION"
+          git pull --rebase
+          git push

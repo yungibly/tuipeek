@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Prints the Homebrew formula for the version in Cargo.toml.
-#   formula.sh SHA256SUMS
+# Prints the Homebrew formula for a release.
+#   formula.sh SHA256SUMS [VERSION]
 set -euo pipefail
 
-sums="${1:?usage: formula.sh SHA256SUMS}"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$(dirname "$0")/../Cargo.toml" | head -1)"
+sums="${1:?usage: formula.sh SHA256SUMS [VERSION]}"
+version="${2:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$(dirname "$0")/../Cargo.toml" | head -1)}"
+version="${version#v}"
 [ -n "$version" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
 
 # The address and the checksum of the archive for one target.
